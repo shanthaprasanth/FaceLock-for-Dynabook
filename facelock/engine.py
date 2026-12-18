@@ -23,6 +23,7 @@ from .status import write_status
 
 LOOP_SLEEP = 0.05
 MAX_CONSECUTIVE_CAMERA_ERRORS = 100
+MAX_CONSECUTIVE_PROCESSING_ERRORS = 100
 REOPEN_INTERVAL_ERRORS = 10
 _stop_requested = False
 
@@ -83,9 +84,12 @@ def run_engine(camera_index=None, compat=True, max_frames=None):
     st = VerificationState()
     written = 0
     consecutive_cam_errors = 0
+    consecutive_proc_errors = 0
     try:
         stored = _load_enrollment()
         detector, recognizer = _load_models()
+        import cv2
+
         index = choose_camera(explicit_index=camera_index)
         print(f"{APP_NAME} engine started on /dev/video{index} | threshold={THRESHOLD}")
         print("Visual status only — not an authentication mechanism")
@@ -106,8 +110,6 @@ def run_engine(camera_index=None, compat=True, max_frames=None):
                     if frame_mean < MIN_FRAME_MEAN:
                         state, note = on_dark_frame(now, st)
                     else:
-                        import cv2
-
                         bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
                         detector.setInputSize((bgr.shape[1], bgr.shape[0]))
                         _, faces = detector.detect(bgr)
@@ -131,6 +133,7 @@ def run_engine(camera_index=None, compat=True, max_frames=None):
                                     state, note = on_strong_match(now, st, score)
                                 else:
                                     state, note = on_weak_match(now, st, score)
+                    consecutive_proc_errors = 0
                 except CameraUnavailable as exc:
                     st.reset()
                     state = State.CAMERA_ERROR
@@ -154,6 +157,11 @@ def run_engine(camera_index=None, compat=True, max_frames=None):
                     st.reset()
                     state = State.PROCESSING_ERROR
                     note = f"{type(exc).__name__}: {exc}"
+                    consecutive_proc_errors += 1
+                    if max_frames is None and consecutive_proc_errors >= MAX_CONSECUTIVE_PROCESSING_ERRORS:
+                        write_status(state, now, st, score, face_count, frame_mean, note, compat=compat)
+                        written += 1
+                        break
 
                 write_status(state, now, st, score, face_count, frame_mean, note, compat=compat)
                 written += 1

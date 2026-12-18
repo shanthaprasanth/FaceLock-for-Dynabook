@@ -79,6 +79,29 @@ class ServiceFailureTests(unittest.TestCase):
             eng.run_engine(max_frames=3)
         self.assertTrue(FakeManager.closed)
 
+    def test_persistent_processing_error_stops_bounded_in_daemon_mode(self):
+        class BadDetector:
+            def setInputSize(self, size):
+                pass
+
+            def detect(self, frame):
+                raise RuntimeError("persistent cv2 error")
+
+        frame = np.zeros((8, 8, 3), dtype=np.uint8) + 100
+        FakeManager.frames = [frame] * 10
+        captured = []
+        with patch.object(eng, "_load_enrollment", return_value=STORED), \
+             patch.object(eng, "_load_models", return_value=(BadDetector(), object())), \
+             patch.object(eng, "choose_camera", return_value=2), \
+             patch.object(eng, "CameraManager", FakeManager), \
+             patch.object(eng, "MAX_CONSECUTIVE_PROCESSING_ERRORS", 3), \
+             patch.object(eng, "write_status", side_effect=lambda state, *a, **kw: captured.append(state)), \
+             patch.object(eng.time, "sleep", return_value=None):
+            eng.run_engine(max_frames=None)
+        self.assertEqual(captured.count(State.PROCESSING_ERROR), 3)
+        self.assertEqual(captured[-1], State.STOPPED)
+        self.assertTrue(FakeManager.closed)
+
     def test_camera_busy_is_reported_and_lease_not_used(self):
         captured = []
 

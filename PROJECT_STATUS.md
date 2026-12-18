@@ -13,8 +13,8 @@ Host: Toshiba Dynabook Portégé X40-J (CachyOS / Arch Linux, Hyprland, hyprlock
   - `_v4l2_info()` now uses `v4l2-ctl --all` so `GREY` pixel format and `Device Caps` (`Video Capture` vs `Metadata Capture`) are accurately detected.
   - Metadata video nodes (`/dev/video1`, `/dev/video3`) are excluded from camera candidates.
   - Fixed `YUYV` scoring bug so `/dev/video0` (RGB `YUYV`) is no longer marked `ir_likely=True`.
-  - Added USB identity discovery (`vendor_id`, `product_id`, `serial`, `interface`), `verify_camera_identity()`, and `CameraManager.reopen()`.
-- Fixed `facelock/engine.py`: model/enrollment validation, bounded camera disconnect/reopen recovery, `SIGHUP` handling.
+  - Added USB identity discovery (`vendor_id`, `product_id`, `serial`, `interface`), `verify_camera_identity()` (failing closed if `require_ir_format=True` and `pixel_format` is missing), `CAP_PROP_BUFFERSIZE = 1` for frame freshness, `CameraManager.reopen()`, and guaranteed `CameraLease` release in `close()`.
+- Fixed `facelock/engine.py`: model/enrollment validation, bounded camera disconnect/reopen recovery, bounded `MAX_CONSECUTIVE_PROCESSING_ERRORS = 100` exit in daemon mode, `SIGHUP` handling.
 - Fixed `facelock/enroll.py`: atomic `.npz` enrollment write (`0600`), non-overwrite guard, and `--headless` mode when no display is attached.
 - Fixed `facelock/paths.py` and `facelock/status.py`: scoped directory creation during migration, PID-unique atomic temp status files, removed unused `display_line` parameters.
 - Fixed `facelock/cli.py`: forwarded `--max-index`, added `--headless` to `enroll`, added `facelock diag` JSON diagnostic command.
@@ -38,12 +38,14 @@ Host: Toshiba Dynabook Portégé X40-J (CachyOS / Arch Linux, Hyprland, hyprlock
 
 - `./tests/run_all.sh`: **PASSED**
   - `test_aegis_ir_engine`: **12 tests OK**
-  - `tests/` (`unittest discover -s tests -v`): **50 tests OK** (covering state transitions, other-person rejection, camera discovery/identity/`reopen()`, lease contention, headless enrollment, service failures, lock lifecycle & `SIGTERM` cleanup, preservation, fail-closed security, sandboxed install/uninstall round-trip, C protocol, `SO_PEERCRED`, replay attacks, rate limits, UID validation, permissions/SHA-256 tamper, timeouts, forged response nonces, and real C PAM return codes via `test_pam_harness`)
-  - `make -C auth all test` (`-std=c11 -Wall -Wextra -Werror -pedantic`): **0 warnings, `test_protocol` passed**
+  - `tests/` (`unittest discover -s tests -v`): **62 tests OK** (covering state transitions, other-person rejection, camera discovery/identity/`reopen()`/lease release, lease contention, headless enrollment, service failures & bounded processing-error exit, lock lifecycle & `SIGTERM` cleanup, preservation, fail-closed security, sandboxed install/uninstall round-trip, C protocol, `SO_PEERCRED`, replay attacks, rate limits, UID validation, permissions/SHA-256 tamper, timeouts, forged response nonces, and real C PAM return codes via `test_pam_harness`)
+  - `make -C auth clean && make -C auth all test` (`-std=c11 -Wall -Wextra -Werror -pedantic`): **0 warnings, `test_protocol` passed**
   - `sh -n` on `bin/facelock`, `bin/facelock-lock`, `install.sh`, `uninstall.sh`, `update.sh`: **OK**
-- `./bin/facelock camera-check` & `./bin/facelock diag` & `auth/check_ir_device.py`:
+- `./bin/facelock camera-check` & `./bin/facelock diag` & `auth/check_ir_device.py` & live `/dev/video2` capture:
   - `/dev/video2` (`Web Camera - HD: Face Authentic`, `GREY 640x360`, `04f2:b6f0`, `if=02`, `serial=0001`) selected first (`score=32`, `ir_likely=true`).
   - `/dev/video0` (`YUYV 640x480`, `if=00`) properly marked `ir_likely=false` (`score=-3`).
+  - Live 10-frame capture on `/dev/video2` via `CameraManager(2)`: `(360, 640, 3)` `uint8`, `0.999s` elapsed, alternating IR pulse means (`~17.06–17.11` dark / `~34.95–39.36` bright), non-zero frame diffs (`17.8–22.3`), clean lease release & re-acquisition.
+  - `auth/facelock_verify_worker.py --require-pad` on `/dev/video2`: returned `DENY PAD_UNAVAILABLE` (exit `1`).
   - `/etc/pam.d/hyprlock` and `/etc/pam.d/greetd` remain untouched; fingerprint (`pam_fprintd.so`) and password fallback intact.
 
 ---

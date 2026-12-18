@@ -9,7 +9,7 @@ Hardware: Toshiba Dynabook Portégé X40-J — Chicony IR Camera (`04f2:b6f0`, s
 
 Direct V4L2 and sysfs inspection of `/dev/video2` and `/dev/video3`:
 
-- `/dev/video2`: `uvcvideo` capture device (`Web Camera - HD: Face Authentic`), `640x360`, pixel format `'GREY'` (8-bit Greyscale), 15.000 FPS, controls `region_of_interest_rectangle` and `region_of_interest_auto_ctrls` only.
+- `/dev/video2`: `uvcvideo` capture device (`Web Camera - HD: Face Authentic`), `640x360`, pixel format `'GREY'` (8-bit Greyscale), 15.000 FPS, controls `region_of_interest_rectangle` and `region_of_interest_auto_ctrls` only. Live 10-frame capture confirmed alternating pulsed IR illumination (`~17.1` dark / `~35.0–39.4` bright frame means) and `auth/facelock_verify_worker.py --require-pad` returns `DENY PAD_UNAVAILABLE`.
 - `/dev/video3`: `UVCH` (UVC Payload Header Metadata), standard kernel UVC metadata node.
 - `/dev/video0`: `Web Camera - HD: Web Camera - H` (RGB webcam on interface `00`).
 

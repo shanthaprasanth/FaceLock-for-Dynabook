@@ -109,9 +109,8 @@ class AuthSecurityAuditTests(unittest.TestCase):
     def _start_authd(self, conf_path: Path) -> subprocess.Popen:
         return subprocess.Popen(
             [str(AUTHD_BIN), "--config", str(conf_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
 
     def _wait_socket(self, sock_path: Path, timeout: float = 2.0) -> None:

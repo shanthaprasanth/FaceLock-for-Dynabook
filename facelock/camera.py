@@ -144,8 +144,10 @@ def verify_camera_identity(
     vinfo = _v4l2_info(index)
     if not vinfo["is_video_capture"]:
         raise CameraUnavailable(f"{device} is not a Video Capture device")
-    if require_ir_format and vinfo["pixel_format"] and vinfo["pixel_format"].upper() not in ("GREY", "Y8", "Y10", "Y16"):
-        raise CameraUnavailable(f"{device} pixel format {vinfo['pixel_format']!r} is not IR greyscale")
+    if require_ir_format:
+        fmt = (vinfo.get("pixel_format") or "").upper()
+        if fmt not in ("GREY", "Y8", "Y10", "Y16"):
+            raise CameraUnavailable(f"{device} pixel format {vinfo.get('pixel_format')!r} is not IR greyscale")
     if any(v is not None for v in (expected_vendor, expected_product, expected_serial, expected_interface)):
         ident = _usb_identity(index)
         checks = [
@@ -313,6 +315,8 @@ class CameraManager:
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
         cap.set(cv2.CAP_PROP_FPS, self.fps)
+        if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         time.sleep(0.05)
         return cap
 
@@ -345,10 +349,12 @@ class CameraManager:
         return frame
 
     def close(self):
-        if self.cap is not None:
-            self.cap.release()
+        try:
+            if self.cap is not None:
+                self.cap.release()
+        finally:
             self.cap = None
-        self.lease.release()
+            self.lease.release()
 
     def __exit__(self, exc_type, exc, tb):
         self.close()

@@ -132,8 +132,7 @@ cd ~/FaceLock-for-Dynabook
 ./tests/run_all.sh
 ```
 
-This runs Python compilation, the legacy state tests, all FaceLock unit tests
-and shell syntax checks. Individual suites can also be run with
+This runs Python compilation, the legacy state tests (12 tests), all FaceLock unit & security tests (62 tests), C auth build/protocol tests, and shell syntax checks. Individual suites can also be run with
 `python -m unittest discover -s tests -v`.
 
 ---

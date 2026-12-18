@@ -200,6 +200,29 @@ class CameraConfigTests(unittest.TestCase):
             with self.assertRaises(CameraUnavailable):
                 verify_camera_identity(0, expected_vendor="04f2", expected_interface="02", require_ir_format=True)
 
+    def test_verify_camera_identity_rejects_missing_pixel_format_when_ir_required(self):
+        with patch("facelock.camera.os.path.exists", return_value=True), \
+             patch("facelock.camera._v4l2_info", return_value={"card": "Cam", "pixel_format": None, "bus_info": "usb", "is_video_capture": True}):
+            with self.assertRaises(CameraUnavailable):
+                verify_camera_identity(2, require_ir_format=True)
+
+    def test_close_releases_lease_even_if_capture_release_fails(self):
+        class FailingReleaseCapture(FakeCapture):
+            def release(self):
+                raise RuntimeError("release failure")
+
+        module = fake_cv2()
+        module.VideoCapture = FailingReleaseCapture
+        with tempfile.TemporaryDirectory() as tmp:
+            lease_path = Path(tmp) / "camera.lock"
+            with patch.dict(sys.modules, {"cv2": module}):
+                cam = CameraManager(2, lease_path=lease_path).__enter__()
+                self.assertTrue(cam.lease.held)
+                with self.assertRaises(RuntimeError):
+                    cam.close()
+                self.assertFalse(cam.lease.held)
+                self.assertIsNone(cam.cap)
+
     def test_reopen_replaces_capture_keeping_lease(self):
         FakeCapture.instances.clear()
         with tempfile.TemporaryDirectory() as tmp:
