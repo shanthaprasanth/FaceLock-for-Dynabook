@@ -1,0 +1,15 @@
+# Example PAM integration (NOT INSTALLED AUTOMATICALLY)
+# Back up /etc/pam.d/hyprlock and /etc/pam.d/greetd before any manual edit.
+# Keep pam_fprintd.so and password fallback intact.
+#
+# /etc/pam.d/hyprlock:
+#   auth sufficient pam_fprintd.so
+#   auth sufficient pam_facelock.so conf=/etc/facelock/auth.conf
+#   auth include login
+#
+# /etc/pam.d/greetd:
+#   auth required   pam_securetty.so
+#   auth requisite  pam_nologin.so
+#   auth sufficient pam_fprintd.so max-tries=1 timeout=10
+#   auth sufficient pam_facelock.so conf=/etc/facelock/auth.conf
+#   auth include    system-local-login

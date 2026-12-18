@@ -1,0 +1,110 @@
+#!/bin/sh
+# FaceLock lock screen wrapper.
+# Starts the IR recognition engine, runs the lock screen, then stops the engine.
+# The camera is ONLY active during the lock screen session.
+# Never restarts the background service - camera stays OFF after unlock.
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+SERVICE="facelock-ir.service"
+DATA_DIR=${FACELOCK_DATA_DIR:-"$HOME/.local/share/facelock"}
+RUNTIME_DIR=${XDG_RUNTIME_DIR:-"$DATA_DIR"}
+PID_FILE="$RUNTIME_DIR/facelock-engine.pid"
+
+if [ -n "$FACELOCK_PYTHON" ]; then
+    PY="$FACELOCK_PYTHON"
+elif [ -x "$HOME/.local/share/facelock/venv/bin/python" ]; then
+    PY="$HOME/.local/share/facelock/venv/bin/python"
+elif [ -x "$HOME/aegis-face-env/bin/python" ]; then
+    # Development compatibility: reuse the existing working environment.
+    PY="$HOME/aegis-face-env/bin/python"
+else
+    PY=python3
+fi
+
+# Default to hyprlock if no command given
+if [ "$#" -eq 0 ]; then
+    set -- hyprlock
+fi
+
+# Avoid stacking lock screens - if hyprlock is already running for this user, exit
+MY_UID=$(id -u)
+if [ "$1" = "hyprlock" ] && pgrep -u "$MY_UID" -x hyprlock >/dev/null 2>&1; then
+    exit 0
+fi
+
+# Stop the background service if it happens to be running (camera stays off outside lock)
+if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet "$SERVICE" 2>/dev/null; then
+    systemctl --user stop "$SERVICE" >/dev/null 2>&1 || true
+fi
+
+# Stop any stale FaceLock engine recorded by a previous crashed wrapper
+if [ -f "$PID_FILE" ]; then
+    OLD_PID=$(cat "$PID_FILE" 2>/dev/null || true)
+    case "$OLD_PID" in
+        ''|*[!0-9]*) ;;
+        *)
+            if kill -0 "$OLD_PID" >/dev/null 2>&1; then
+                kill -TERM "$OLD_PID" >/dev/null 2>&1 || true
+                sleep 0.2
+                if kill -0 "$OLD_PID" >/dev/null 2>&1; then
+                    kill -KILL "$OLD_PID" >/dev/null 2>&1 || true
+                fi
+            fi
+            ;;
+    esac
+    rm -f "$PID_FILE" 2>/dev/null || true
+fi
+
+ENGINE_PID=""
+CLEANED=0
+
+stop_engine() {
+    pid=$1
+    [ -n "$pid" ] || return 0
+    if kill -0 "$pid" >/dev/null 2>&1; then
+        kill -TERM "$pid" >/dev/null 2>&1 || true
+        i=0
+        while [ "$i" -lt 20 ] && kill -0 "$pid" >/dev/null 2>&1; do
+            sleep 0.05
+            i=$((i + 1))
+        done
+        if kill -0 "$pid" >/dev/null 2>&1; then
+            kill -KILL "$pid" >/dev/null 2>&1 || true
+        fi
+    fi
+    wait "$pid" >/dev/null 2>&1 || true
+}
+
+cleanup() {
+    [ "$CLEANED" -eq 1 ] && return
+    CLEANED=1
+
+    stop_engine "$ENGINE_PID"
+    rm -f "$PID_FILE" 2>/dev/null || true
+    # Do NOT unlink camera.lock (flock requires stable inode) and do NOT restart service.
+}
+
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM HUP
+
+mkdir -p "$RUNTIME_DIR" 2>/dev/null || true
+
+# Start the recognition engine in background
+PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m facelock.cli engine &
+ENGINE_PID=$!
+printf '%s\n' "$ENGINE_PID" > "$PID_FILE" 2>/dev/null || true
+
+# Wait briefly for engine initialization without blocking if it exits early
+i=0
+while [ "$i" -lt 8 ]; do
+    if ! kill -0 "$ENGINE_PID" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+
+# Run the lock screen (hyprlock or other)
+"$@"
+STATUS=$?
+
+exit "$STATUS"

@@ -1,0 +1,55 @@
+#!/bin/sh
+# Run a lock command while FaceLock owns the IR camera.
+# Camera starts before the lock screen and stops when it exits.
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+SERVICE="facelock-ir.service"
+
+if [ -n "$FACELOCK_PYTHON" ]; then
+    PY="$FACELOCK_PYTHON"
+elif [ -x "$HOME/.local/share/facelock/venv/bin/python" ]; then
+    PY="$HOME/.local/share/facelock/venv/bin/python"
+elif [ -x "$HOME/aegis-face-env/bin/python" ]; then
+    PY="$HOME/aegis-face-env/bin/python"
+else
+    PY=python3
+fi
+
+if [ "$#" -eq 0 ]; then
+    set -- hyprlock
+fi
+
+# Avoid stacking lock screens.
+if pgrep -x hyprlock >/dev/null 2>&1; then
+    exit 0
+fi
+
+WAS_ACTIVE=0
+if systemctl --user is-active --quiet "$SERVICE" 2>/dev/null; then
+    WAS_ACTIVE=1
+    systemctl --user stop "$SERVICE" >/dev/null 2>&1 || true
+fi
+
+ENGINE_PID=""
+CLEANED=0
+cleanup() {
+    [ "$CLEANED" -eq 1 ] && return
+    CLEANED=1
+    if [ -n "$ENGINE_PID" ]; then
+        kill -TERM "$ENGINE_PID" >/dev/null 2>&1 || true
+        wait "$ENGINE_PID" >/dev/null 2>&1 || true
+    fi
+    if [ "$WAS_ACTIVE" -eq 1 ]; then
+        systemctl --user start "$SERVICE" >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
+
+PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m facelock.cli engine &
+ENGINE_PID=$!
+sleep 0.6
+
+"$@"
+STATUS=$?
+cleanup
+exit "$STATUS"

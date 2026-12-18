@@ -1,0 +1,22 @@
+# FaceLock privileged authentication helper configuration
+# Install target (root:root, mode 0644): /etc/facelock/auth.conf
+#
+# SECURITY NOTICE:
+# Keep enabled = false and require_pad = true unless validated PAD/liveness
+# hardware and independent security testing have passed.
+# The Dynabook 04f2:b6f0 2D IR camera lacks hardware depth/liveness attestation.
+
+enabled = false
+require_pad = true
+log_reason = true
+timeout_ms = 2500
+min_uid = 1000
+rate_limit_max = 5
+rate_limit_window_s = 60
+
+socket_path = /run/facelock/auth.sock
+template_dir = /var/lib/facelock/templates
+model_dir = /usr/share/facelock/models
+manifest_path = /etc/facelock/models.sha256
+camera_device = /dev/v4l/by-path/pci-0000:00:14.0-usb-0:6:1.2-video-index0
+verifier_exec = /usr/lib/facelock/facelock-verify

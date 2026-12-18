@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=FaceLock
+GenericName=Face recognition status
+Comment=FaceLock face recognition status display (visual only, not authentication)
+Exec=/home/shan/FaceLock-for-Dynabook/bin/facelock status --watch
+Terminal=true
+Categories=Utility;
+Keywords=face;ir;camera;status;
+StartupNotify=false

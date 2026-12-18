@@ -1,0 +1,13 @@
+.aider*
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/
+/auth/facelock-authd
+/auth/facelock_protocol.o
+/auth/pam_facelock.so
+/auth/test_protocol
+/auth/test_pam_harness

@@ -1,0 +1,16 @@
+#!/bin/sh
+# FaceLock CLI launcher. Resolves an isolated Python environment.
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+
+if [ -n "$FACELOCK_PYTHON" ]; then
+    PY="$FACELOCK_PYTHON"
+elif [ -x "$HOME/.local/share/facelock/venv/bin/python" ]; then
+    PY="$HOME/.local/share/facelock/venv/bin/python"
+elif [ -x "$HOME/aegis-face-env/bin/python" ]; then
+    # Development compatibility: reuse the existing working environment.
+    PY="$HOME/aegis-face-env/bin/python"
+else
+    PY=python3
+fi
+
+PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -m facelock.cli "$@"

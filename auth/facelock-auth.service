@@ -1,0 +1,35 @@
+[Unit]
+Description=FaceLock Privileged Authentication Helper (disabled by default)
+After=systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/facelock/facelock-authd --config /etc/facelock/auth.conf
+RuntimeDirectory=facelock
+RuntimeDirectoryMode=0755
+StateDirectory=facelock
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=2
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/facelock /usr/share/facelock /usr/lib/facelock
+ReadWritePaths=/run/facelock
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+UMask=0077
+# DeviceAllow=char-video4linux r
+
+# Do NOT enable until PAD & independent security testing pass.
+[Install]
+WantedBy=multi-user.target

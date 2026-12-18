@@ -1,0 +1,13 @@
+[Unit]
+Description=FaceLock IR Recognition Engine
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/aegis-face/bin/facelock engine
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

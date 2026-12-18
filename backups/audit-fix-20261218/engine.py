@@ -1,0 +1,140 @@
+"""FaceLock IR recognition engine (YuNet + SFace)."""
+
+import signal
+import time
+
+import numpy as np
+
+from . import APP_NAME
+from .camera import CameraManager, CameraBusy, CameraUnavailable, choose_camera
+from .paths import DETECTOR_MODEL, RECOGNIZER_MODEL, ENROLLMENT, migrate_legacy_data
+from .state import (
+    MIN_FRAME_MEAN,
+    THRESHOLD,
+    State,
+    VerificationState,
+    on_dark_frame,
+    on_no_face,
+    on_strong_match,
+    on_weak_match,
+)
+from .status import write_status
+
+LOOP_SLEEP = 0.05
+_stop_requested = False
+
+
+def _handle_signal(signum, frame):
+    global _stop_requested
+    _stop_requested = True
+
+
+def _load_models():
+    import cv2
+
+    detector = cv2.FaceDetectorYN.create(str(DETECTOR_MODEL), "", (640, 360), 0.6, 0.3, 5000)
+    recognizer = cv2.FaceRecognizerSF.create(str(RECOGNIZER_MODEL), "")
+    return detector, recognizer
+
+
+def _load_enrollment():
+    migrate_legacy_data()
+    stored = np.load(ENROLLMENT)["embedding"].astype(np.float32)
+    norm = float(np.linalg.norm(stored))
+    if norm < 1e-9:
+        raise RuntimeError("stored embedding is invalid")
+    return stored / norm
+
+
+def _normalize(feature):
+    feat = feature.flatten().astype(np.float32)
+    norm = float(np.linalg.norm(feat))
+    if norm < 1e-9:
+        return None
+    return feat / norm
+
+
+def run_engine(camera_index=None, compat=True, max_frames=None):
+    """Run the recognition loop until stopped.
+
+    The camera lease is held for the whole session, so enrollment, lock-screen
+    sessions and the background service cannot open the same IR camera.
+    """
+    global _stop_requested
+    _stop_requested = False
+    previous = {}
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        previous[sig] = signal.signal(sig, _handle_signal)
+
+    st = VerificationState()
+    written = 0
+    try:
+        stored = _load_enrollment()
+        detector, recognizer = _load_models()
+        index = choose_camera(explicit_index=camera_index)
+        print(f"{APP_NAME} engine started on /dev/video{index} | threshold={THRESHOLD}")
+        print("Visual status only — not an authentication mechanism")
+
+        with CameraManager(index) as camera:
+            while not _stop_requested and (max_frames is None or written < max_frames):
+                now = time.monotonic()
+                score = None
+                face_count = 0
+                frame_mean = None
+                note = None
+                try:
+                    frame = camera.read()
+                    gray = frame[:, :, 0] if len(frame.shape) == 3 else frame
+                    frame_mean = float(gray.mean())
+
+                    if frame_mean < MIN_FRAME_MEAN:
+                        state, note = on_dark_frame(now, st)
+                    else:
+                        import cv2
+
+                        bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+                        detector.setInputSize((bgr.shape[1], bgr.shape[0]))
+                        _, faces = detector.detect(bgr)
+                        face_count = 0 if faces is None else len(faces)
+                        if face_count == 0:
+                            state, note = on_no_face(now, st)
+                        elif face_count > 1:
+                            st.reset()
+                            state = State.MULTIPLE_FACES
+                            note = "More than one face visible"
+                        else:
+                            aligned = recognizer.alignCrop(bgr, faces[0])
+                            feature = _normalize(recognizer.feature(aligned))
+                            if feature is None:
+                                st.reset()
+                                state = State.PROCESSING_ERROR
+                                note = "Invalid face embedding"
+                            else:
+                                score = float(np.dot(stored, feature))
+                                if score >= THRESHOLD:
+                                    state, note = on_strong_match(now, st, score)
+                                else:
+                                    state, note = on_weak_match(now, st, score)
+                except CameraUnavailable as exc:
+                    st.reset()
+                    state = State.CAMERA_ERROR
+                    note = str(exc)
+                except Exception as exc:  # cv2.error and any processing fault
+                    st.reset()
+                    state = State.PROCESSING_ERROR
+                    note = f"{type(exc).__name__}: {exc}"
+
+                write_status(state, now, st, score, face_count, frame_mean, note, compat=compat)
+                written += 1
+                time.sleep(LOOP_SLEEP)
+    except CameraBusy as exc:
+        write_status(State.CAMERA_ERROR, time.monotonic(), st, note=str(exc), compat=compat)
+        raise
+    except Exception as exc:
+        write_status(State.PROCESSING_ERROR, time.monotonic(), st,
+                     note=f"{type(exc).__name__}: {exc}", compat=compat)
+        raise
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        write_status(State.STOPPED, time.monotonic(), st, note=f"{APP_NAME} engine stopped", compat=compat)
