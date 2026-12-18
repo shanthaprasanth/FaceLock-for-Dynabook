@@ -11,3 +11,14 @@ venv/
 /auth/pam_facelock.so
 /auth/test_protocol
 /auth/test_pam_harness
+
+# Local recovery and temporary backups
+*.bak
+*.backup
+*.prefacelock-*
+*.pre-*
+*.stability-backup*
+*.facelock-backup
+/backups/audit-fix-20261218/*.o
+/backups/audit-fix-20261218/*.so
+/backups/audit-fix-20261218/test_protocol
