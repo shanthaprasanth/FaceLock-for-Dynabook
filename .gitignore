@@ -24,3 +24,4 @@ venv/
 /backups/audit-fix-20261218/test_protocol
 *.bak-*
 *-backup
+*.bak.*
