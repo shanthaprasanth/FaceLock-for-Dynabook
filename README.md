@@ -1,5 +1,10 @@
 # FaceLock
 
+> [!WARNING]
+> **Project status: WORK IN PROGRESS (WIP)**
+>
+> FaceLock-for-Dynabook is actively under development. Features, interfaces, and experimental components may change. The current release provides visual face recognition status only; it cannot authenticate users or unlock the system. Experimental PAD is research-only and is not validated for real-world authentication. Fingerprint and password login remain the supported authentication methods.
+
 **Application:** FaceLock
 **Project / repository:** FaceLock-for-Dynabook
 **Command and service prefix:** `facelock`
