@@ -371,6 +371,51 @@ class AuthSecurityAuditTests(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
+    def test_fake_allow_pad_pass_token_never_authorizes(self) -> None:
+        # Regression: a verifier must not be able to authorize auth by printing a
+        # plain-text success token. The daemon has no authenticated hardware PAD
+        # evidence channel in this release, so ALLOW PAD_PASS is always denied.
+        scripts = [
+            "#!/usr/bin/python3\nprint('ALLOW PAD_PASS')\n",
+            "#!/bin/sh\necho 'ALLOW PAD_PASS'\n",
+            "#!/usr/bin/python3\nimport sys; sys.stdout.write('ALLOW PAD_PASS\\n')\n",
+        ]
+        for script in scripts:
+            with self.subTest(script=script):
+                with tempfile.TemporaryDirectory() as td:
+                    tmp = Path(td)
+                    conf_path, sock_path, _ = self._write_base_env(tmp, script, enabled=True)
+                    proc = self._start_authd(conf_path)
+                    try:
+                        self._wait_socket(sock_path)
+                        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        cli.settimeout(2.0)
+                        cli.connect(str(sock_path))
+                        cli.sendall(make_request(os.getuid()))
+                        data = cli.recv(RES_STRUCT.size)
+                        cli.close()
+                        self.assertEqual(len(data), RES_STRUCT.size)
+                        _, _, _, result, reason, pad_status, _, _ = RES_STRUCT.unpack(data)
+                        self.assertEqual(result, FL_RESULT_DENY)
+                        self.assertEqual(reason, 13)  # FL_REASON_PAD_UNAVAILABLE
+                        self.assertEqual(pad_status, 2)  # FL_PAD_UNAVAILABLE
+                    finally:
+                        proc.terminate()
+                        proc.wait(timeout=3)
+                        if proc.stdout:
+                            proc.stdout.close()
+                        if proc.stderr:
+                            proc.stderr.close()
+
+    def test_worker_has_no_pad_opt_out(self) -> None:
+        import sys
+        res = subprocess.run(
+            [sys.executable, str(AUTH_DIR / "facelock_verify_worker.py"), "--help"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("--no-require-pad", res.stdout)
+
     def test_worker_rejects_symlink_template(self) -> None:
         import sys
         with tempfile.TemporaryDirectory() as td:
@@ -386,7 +431,7 @@ class AuthSecurityAuditTests(unittest.TestCase):
                     "--template", str(sym_tpl),
                     "--model-dir", str(ROOT / "models"),
                     "--camera", "/dev/nonexistent-facelock-cam",
-                    "--no-require-pad",
+                    "--require-pad",
                 ],
                 capture_output=True, text=True, timeout=10,
             )

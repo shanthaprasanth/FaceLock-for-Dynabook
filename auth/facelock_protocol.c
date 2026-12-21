@@ -87,17 +87,16 @@ int fl_validate_response(const struct fl_auth_response *response, const struct f
         return 0;
     if (response->message_type != FL_MSG_AUTH_RESPONSE)
         return 0;
-    if (response->result != FL_RESULT_ALLOW && response->result != FL_RESULT_DENY)
+    /* Deny-only release: the protocol has no representation for success. */
+    if (response->result != FL_RESULT_DENY)
         return 0;
     if (response->pad_status > FL_PAD_PASS)
         return 0;
     if (response->reason > FL_REASON_INTERNAL)
         return 0;
-    /* Fail-closed invariant: ALLOW is valid ONLY with PAD_PASS and REASON_OK */
-    if (response->result == FL_RESULT_ALLOW) {
-        if (response->pad_status != FL_PAD_PASS || response->reason != FL_REASON_OK)
-            return 0;
-    }
+    /* No privileged PAD evidence channel exists, so PAD_PASS is never valid. */
+    if (response->pad_status == FL_PAD_PASS)
+        return 0;
     if (!nonce_valid(response->nonce) || !nonce_valid(request->nonce))
         return 0;
     return nonce_equal(response->nonce, request->nonce);

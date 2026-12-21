@@ -362,7 +362,7 @@ static void invoke_verifier(const struct fl_auth_config *cfg,
             (char *)"--model-dir", (char *)cfg->model_dir,
             (char *)"--camera", (char *)cfg->camera_device,
             (char *)"--timeout-ms", to_str,
-            (char *)(cfg->require_pad ? "--require-pad" : "--no-require-pad"),
+            (char *)"--require-pad",
             NULL
         };
         char *const env_clean[] = {
@@ -454,9 +454,16 @@ static void invoke_verifier(const struct fl_auth_config *cfg,
     }
 
     if (strcmp(buf, "ALLOW PAD_PASS") == 0) {
-        res->result = FL_RESULT_ALLOW;
-        res->pad_status = FL_PAD_PASS;
-        res->reason = FL_REASON_OK;
+        /*
+         * Fail closed: a plain-text verifier token is not authenticated
+         * hardware PAD evidence. No genuine hardware-PAD authorization channel
+         * exists in this release, so any PAD success claim is denied.
+         * Unknown/missing/2D-only cameras, stale/malformed/synthetic evidence,
+         * and forged verifier output all take this path.
+         */
+        res->result = FL_RESULT_DENY;
+        res->pad_status = FL_PAD_UNAVAILABLE;
+        res->reason = FL_REASON_PAD_UNAVAILABLE;
         return;
     }
 
@@ -515,6 +522,12 @@ static void process_client_request(int cfd, const struct ucred *peer,
         goto respond;
     }
 
+    if (!cfg->require_pad) {
+        res.pad_status = FL_PAD_UNAVAILABLE;
+        res.reason = FL_REASON_PAD_UNAVAILABLE;
+        goto respond;
+    }
+
     char pwbuf[4096];
     struct passwd pwd;
     struct passwd *pw = NULL;
@@ -544,7 +557,7 @@ respond:
     res.response_ts_ns = fl_monotonic_ns();
     (void)fl_send_exact(cfd, &res, sizeof(res), 200);
     daemon_audit(cfg, (uint32_t)peer->uid, (uint32_t)peer->pid, req->uid,
-                 req->service, res.result == FL_RESULT_ALLOW ? "ALLOW" : "DENY", res.reason);
+                 req->service, "DENY", res.reason);
     shutdown(cfd, SHUT_RDWR);
     close(cfd);
 }

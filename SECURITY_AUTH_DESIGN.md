@@ -1,9 +1,11 @@
 # FaceLock — Secure Native PAM Authentication Design
 
-**Status: DESIGN ONLY. Face authentication is NOT implemented and is NOT enabled.**
-No PAM file was modified, no PAM module was installed, no root helper exists, and
-no active login configuration was changed by this work. FaceLock currently shows
-visual status only. Any claim that FaceLock unlocks a session would be false.
+**Status: DENY-ONLY PROTOTYPE. Face authentication is NOT enabled.**
+Source for a native PAM module, daemon, protocol and verifier exists under
+`auth/`, but no PAM file was modified, no PAM module was installed, and no root
+helper is activated by the installer. The release protocol has no success
+result; even a forged `ALLOW PAD_PASS` token returns `PAM_AUTH_ERR`. FaceLock
+shows visual status only. Any claim that FaceLock unlocks a session is false.
 
 Date: 2026-12-18
 Project: FaceLock-for-Dynabook (`/home/shan/FaceLock-for-Dynabook`)
@@ -159,15 +161,22 @@ returns only a one-shot, nonce-bound decision to the PAM module.
   `CLOCK_MONOTONIC` before the request.
 - Uses `poll()` with an absolute deadline; never blocks forever. Cleans up on
   `SIGINT`/`SIGTERM`/`SIGPIPE` and always closes the socket.
-- Accepts `PAM_SUCCESS` **only** when all of the following hold: config enabled,
-  response magic/version valid, response nonce equals request nonce, response
-  timestamp is within the deadline, decision is `AUTHENTICATED`, PAD result is
-  `PASS`, target uid matches `PAM_USER`, and peer is the expected root helper.
+- Current release: never accepts `PAM_SUCCESS`. The protocol contains only
+  `FL_RESULT_DENY`; the branch below is a future design requirement, not active
+  behaviour: config enabled, response magic/version valid, nonce equals request
+  nonce, deadline valid, fresh attestation, independently validated PAD,
+  target uid matches `PAM_USER`, and peer is the expected root helper.
 - Every other outcome returns `PAM_IGNORE` (face unavailable/not attempted) or
   `PAM_AUTH_ERR` (face attempted but denied). With the proposed `sufficient`
   ordering, **neither result can unlock by itself**; fingerprint/password
-  continue to decide. This is the fail-closed boundary: the only path to
-  `PAM_SUCCESS` is a fresh, verified helper attestation.
+  continue to decide. In this release there is no active path to `PAM_SUCCESS`.
+  A future release would require a fresh, independently verified helper
+  attestation plus validated PAD before any allow decision could be considered.
+- Fail-closed availability: when `enabled = true` and the helper socket is
+  missing or unreachable, `pam_sm_authenticate()` returns `PAM_AUTH_ERR`, not
+  `PAM_IGNORE`. Returning `PAM_IGNORE` there would let an all-ignored PAM stack
+  authenticate. When `enabled = false`, the module abstains with
+  `PAM_IGNORE`, which is the intended "not configured" behavior.
 - Logs reason codes to the PAM audit trail (journal), never embeddings, frames,
   scores used as templates, or secrets.
 

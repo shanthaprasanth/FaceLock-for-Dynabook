@@ -32,12 +32,30 @@ data and ONNX models are preserved and copied, never moved or deleted.
   compatibility, to `~/.local/share/aegis-face/status-ir.json`.
 - Keeps fingerprint and password authentication exactly as before.
 
+## Experimental 2D-IR PAD (non-authenticating)
+
+FaceLock includes an **EXPERIMENTAL** software PAD research module for the built-in 2D GREY IR camera (`04f2:b6f0`, `/dev/video2`). It computes weak liveness/spoof-suspicion signals (temporal consistency, landmark motion/blink/pose proxies, optical-flow when available, IR/texture stats, randomized challenge planning) and exposes:
+
+```sh
+facelock pad-check --json --experimental
+facelock pad-evaluate --json --benchmark
+facelock pad-evaluate --json --camera --device /dev/video2 --frames 10 --seconds 3
+```
+
+`--camera` captures a short bounded real-IR sequence, converts genuine frames to
+validated `FrameObservation` objects using YuNet, and reports the experimental
+decision with `authenticates: false`. It does not save frames, does not store
+landmarks, and reports missing face/landmark/optical-flow signals explicitly.
+
+This is **not** hardware-backed PAD and **not** an authentication decision. Real-world FAR/FRR are NOT MEASURED.
+
 ## What FaceLock does NOT do
 
 - It does not implement face unlock.
 - It does not modify PAM services.
 - It does not patch GDM, SDDM or Noctalia Greeter.
 - It does not treat any status file as proof of identity.
+- It does not treat experimental PAD output as authentication evidence.
 
 See `SECURITY.md` and `GREETER_INTEGRATION.md`.
 
@@ -112,9 +130,22 @@ facelock status                 # one line
 facelock status --watch         # live output
 facelock status --json          # raw status
 facelock camera-check           # list cameras and IR candidates
+facelock camera-info --json     # read-only V4L2/USB metadata for one device
+facelock camera-test --json     # bounded camera read test, no face detection
+facelock verify --json          # bounded visual-only recognition check
+facelock config-check --json    # read-only config/data validation
+facelock service-status --json  # read-only user service state
+facelock diag                   # diagnostics (alias: diagnostics)
 facelock migrate                # re-run data migration (non-destructive)
-facelock enroll --force       # intentionally overwrite enrollment
+facelock enroll --force         # intentionally overwrite enrollment
 ```
+
+All commands are visual-only. `verify` never unlocks the session; `camera-test`,
+`verify`, and `pad-evaluate --camera` are frame- and time-bounded and release the
+camera lease on exit.
+
+See `INSTALL.md`, `TROUBLESHOOTING.md`, `DEVELOPMENT.md`,
+`HARDWARE_LIMITATIONS.md`, `PAD_ANALYSIS.md`, `SECURITY.md`, and `CHANGELOG.md`.
 
 Lock with the FaceLock camera lifecycle:
 
@@ -132,7 +163,7 @@ cd ~/FaceLock-for-Dynabook
 ./tests/run_all.sh
 ```
 
-This runs Python compilation, the legacy state tests (12 tests), all FaceLock unit & security tests (62 tests), C auth build/protocol tests, and shell syntax checks. Individual suites can also be run with
+This runs Python compilation, the legacy state tests (12 tests), all FaceLock unit & security tests (139 tests, including enrollment persistence, status-file, camera-lease/identity, PAM fail-closed and PAD regressions), a clean-capable C auth build/protocol test, and shell syntax checks. Individual suites can also be run with
 `python -m unittest discover -s tests -v`.
 
 ---
@@ -150,8 +181,10 @@ This runs Python compilation, the legacy state tests (12 tests), all FaceLock un
 ## Security limitations
 
 FaceLock is not secure authentication. A user-writable status file can be
-forged; no privileged component exists; no presentation-attack detection or
-liveness proof is implemented. Face authentication is **disabled** and every
-policy decision fails closed. Fingerprint and password remain available.
-See `SECURITY.md` for the design requirements that would be needed before
-considering real face unlock.
+forged; no privileged authenticator is installed; experimental PAD is isolated
+and non-authenticating; the 2D IR camera has no verified depth or hardware
+liveness channel. Face authentication is **disabled**, the auth protocol has no
+ALLOW result, and every policy decision fails closed. Fingerprint and password
+remain available. See `SECURITY.md` and `HARDWARE_LIMITATIONS.md` for the design
+requirements and hardware limits that would need to change before considering
+real face unlock.

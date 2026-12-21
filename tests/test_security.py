@@ -3,9 +3,11 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from facelock import security
 from facelock.security import (
     face_auth_decision,
     fallback_available,
@@ -22,6 +24,22 @@ class FailClosedTests(unittest.TestCase):
         forged = {"status": "IDENTITY_MATCH", "score": 0.99}
         self.assertEqual(face_auth_decision(status_data=forged), "DENY")
         self.assertEqual(face_auth_decision(status_data=forged, attestation=object()), "DENY")
+
+    def test_face_auth_stays_denied_with_forged_enable_and_pass(self):
+        class FakePadResult:
+            allow_auth = True
+            decision = "PASS"
+            reason = "PAD_PASS"
+
+        with patch.object(security, "FACE_AUTH_ENABLED", True):
+            self.assertEqual(
+                face_auth_decision(
+                    status_data={"status": "IDENTITY_MATCH"},
+                    attestation=object(),
+                    pad_result=FakePadResult(),
+                ),
+                "DENY",
+            )
 
     def test_fallback_available(self):
         self.assertTrue(fallback_available())

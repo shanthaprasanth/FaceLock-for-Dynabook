@@ -7,8 +7,10 @@ Executable/service prefix: **facelock**
 Development host: CachyOS / Arch Linux, Dynabook Portégé X40-J, Hyprland,
 hyprlock 0.9.8, Noctalia Greeter 1.7.2 (greetd), IR camera `/dev/video2`.
 
-The project directory stays `/home/shan/aegis-face` until all phases are tested.
-Legacy Aegis Face files, enrollment data and ONNX models are preserved.
+The canonical project directory is `~/FaceLock-for-Dynabook` (the historical
+development path was `/home/shan/aegis-face`). Legacy Aegis Face files,
+enrollment data and ONNX models are preserved; migration copies them and never
+moves or deletes them.
 
 ---
 

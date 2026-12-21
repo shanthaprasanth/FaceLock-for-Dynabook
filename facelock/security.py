@@ -1,12 +1,15 @@
-"""Fail-closed authentication policy helpers.
+"""Deny-only authentication policy for the visual status release.
 
-FaceLock currently provides *visual status only*. The functions here exist so
-that tests can assert the security boundary: user-writable status files are
-never accepted as identity evidence, and face authentication is denied until a
-real privileged component exists.
+FaceLock provides *visual status only*. These helpers exist so tests and
+reviewers can assert the boundary: a user-writable status file is never identity
+evidence, and no caller-supplied attestation or PAD result can authorize PAM.
+
+``FACE_AUTH_ENABLED`` is a documented diagnostic constant. It is never
+consulted as an allow switch; this release has no privileged authentication
+channel, so every decision is DENY regardless of its value.
 """
 
-FACE_AUTH_ENABLED = False  # Never auto-enable. Explicit opt-in + security review required.
+FACE_AUTH_ENABLED = False  # Never auto-enable. Explicit opt-in + review required.
 
 
 def status_is_authentication_evidence(status_data):
@@ -14,15 +17,15 @@ def status_is_authentication_evidence(status_data):
     return False
 
 
-def face_auth_decision(status_data=None, attestation=None):
-    """Return a PAM-style result. Always fails closed in this release.
+def face_auth_decision(status_data=None, attestation=None, pad_result=None):
+    """Always return ``DENY`` in this release.
 
-    ``attestation`` is reserved for a future root-owned authenticator verified
-    over SO_PEERCRED with nonce/anti-replay checks. No such component exists,
-    so every request is denied regardless of status file contents.
+    The arguments are accepted for API compatibility with the design document
+    and security tests. They are deliberately ignored: no status file,
+    attestation object, algorithm score, or experimental PAD result may produce
+    an allow decision in this release.
     """
-    if not FACE_AUTH_ENABLED or attestation is None:
-        return "DENY"
+    del status_data, attestation, pad_result
     return "DENY"
 
 

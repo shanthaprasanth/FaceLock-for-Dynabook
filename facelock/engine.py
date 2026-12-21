@@ -3,13 +3,21 @@
 import os
 import signal
 import time
+import zipfile
 
 import numpy as np
 
 from . import APP_NAME
-from .camera import CameraManager, CameraBusy, CameraUnavailable, choose_camera
+from .camera import (
+    CameraBusy,
+    CameraIdentityChanged,
+    CameraManager,
+    CameraUnavailable,
+    choose_camera,
+)
 from .paths import DETECTOR_MODEL, RECOGNIZER_MODEL, ENROLLMENT, migrate_legacy_data
 from .state import (
+    EMBEDDING_DIM,
     MIN_FRAME_MEAN,
     THRESHOLD,
     State,
@@ -49,10 +57,17 @@ def _load_enrollment():
     migrate_legacy_data()
     if not os.path.isfile(ENROLLMENT):
         raise FileNotFoundError(f"enrollment file missing: {ENROLLMENT} (run 'facelock enroll')")
-    with np.load(ENROLLMENT) as data:
-        if "embedding" not in data:
-            raise RuntimeError(f"enrollment file missing 'embedding' key: {ENROLLMENT}")
-        stored = data["embedding"].astype(np.float32).flatten()
+    try:
+        with np.load(ENROLLMENT, allow_pickle=False) as data:
+            if "embedding" not in data:
+                raise RuntimeError(f"enrollment file missing 'embedding' key: {ENROLLMENT}")
+            stored = np.asarray(data["embedding"], dtype=np.float32).flatten()
+    except (OSError, ValueError, EOFError, zipfile.BadZipFile) as exc:
+        raise RuntimeError(f"enrollment file is unreadable or corrupted: {ENROLLMENT}: {exc}") from exc
+    if stored.size != EMBEDDING_DIM:
+        raise RuntimeError(
+            f"enrollment embedding must have {EMBEDDING_DIM} values, got {stored.size}: {ENROLLMENT}"
+        )
     if not np.all(np.isfinite(stored)):
         raise RuntimeError("stored embedding contains non-finite values")
     norm = float(np.linalg.norm(stored))
@@ -62,7 +77,11 @@ def _load_enrollment():
 
 
 def _normalize(feature):
-    feat = feature.flatten().astype(np.float32)
+    feat = np.asarray(feature, dtype=np.float32).flatten()
+    if feat.size != EMBEDDING_DIM:
+        return None
+    if not np.all(np.isfinite(feat)):
+        return None
     norm = float(np.linalg.norm(feat))
     if norm < 1e-9:
         return None
@@ -83,6 +102,7 @@ def run_engine(camera_index=None, compat=True, max_frames=None):
 
     st = VerificationState()
     written = 0
+    last_runtime_status = None
     consecutive_cam_errors = 0
     consecutive_proc_errors = 0
     try:
@@ -147,10 +167,19 @@ def run_engine(camera_index=None, compat=True, max_frames=None):
                         try:
                             camera.reopen()
                             note = f"{exc} (reopened)"
+                        except CameraIdentityChanged as identity_exc:
+                            last_runtime_status = write_status(
+                                state, now, st, score, face_count, frame_mean,
+                                str(identity_exc), compat=compat,
+                            ) or last_runtime_status
+                            written += 1
+                            break
                         except CameraUnavailable as reopen_exc:
                             note = str(reopen_exc)
                     if max_frames is None and consecutive_cam_errors >= MAX_CONSECUTIVE_CAMERA_ERRORS:
-                        write_status(state, now, st, score, face_count, frame_mean, note, compat=compat)
+                        last_runtime_status = write_status(
+                            state, now, st, score, face_count, frame_mean, note, compat=compat
+                        ) or last_runtime_status
                         written += 1
                         break
                 except Exception as exc:  # cv2.error and any processing fault
@@ -159,11 +188,15 @@ def run_engine(camera_index=None, compat=True, max_frames=None):
                     note = f"{type(exc).__name__}: {exc}"
                     consecutive_proc_errors += 1
                     if max_frames is None and consecutive_proc_errors >= MAX_CONSECUTIVE_PROCESSING_ERRORS:
-                        write_status(state, now, st, score, face_count, frame_mean, note, compat=compat)
+                        last_runtime_status = write_status(
+                            state, now, st, score, face_count, frame_mean, note, compat=compat
+                        ) or last_runtime_status
                         written += 1
                         break
 
-                write_status(state, now, st, score, face_count, frame_mean, note, compat=compat)
+                last_runtime_status = write_status(
+                    state, now, st, score, face_count, frame_mean, note, compat=compat
+                ) or last_runtime_status
                 written += 1
                 time.sleep(LOOP_SLEEP)
     except CameraBusy as exc:
@@ -177,3 +210,4 @@ def run_engine(camera_index=None, compat=True, max_frames=None):
         for sig, handler in previous.items():
             signal.signal(sig, handler)
         write_status(State.STOPPED, time.monotonic(), st, note=f"{APP_NAME} engine stopped", compat=compat)
+    return last_runtime_status

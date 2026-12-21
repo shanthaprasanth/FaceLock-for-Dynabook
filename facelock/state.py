@@ -12,6 +12,9 @@ IDENTITY_HOLD_SECONDS = 1.5
 MIN_FRAME_MEAN = 28.0
 STALE_AFTER_SECONDS = 2.5
 
+# SFace (face_recognition_sface) embeddings are 128-dimensional floats.
+EMBEDDING_DIM = 128
+
 
 class State:
     NO_FACE = "NO_FACE"

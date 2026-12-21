@@ -45,7 +45,9 @@ class ServiceFailureTests(unittest.TestCase):
 
     def _run(self, frames=None):
         captured = []
-        with patch.object(eng, "_load_enrollment", return_value=STORED), \
+        fake_cv2 = type("FakeCV2", (), {"COLOR_GRAY2BGR": 8, "cvtColor": lambda self, g, code=None: g})()
+        with patch.dict(sys.modules, {"cv2": fake_cv2}), \
+             patch.object(eng, "_load_enrollment", return_value=STORED), \
              patch.object(eng, "_load_models", return_value=(object(), object())), \
              patch.object(eng, "choose_camera", return_value=2), \
              patch.object(eng, "CameraManager", FakeManager), \
@@ -70,7 +72,9 @@ class ServiceFailureTests(unittest.TestCase):
 
         frame = np.zeros((8, 8, 3), dtype=np.uint8) + 100
         FakeManager.frames = [frame, frame, frame]
-        with patch.object(eng, "_load_enrollment", return_value=STORED), \
+        fake_cv2 = type("FakeCV2", (), {"COLOR_GRAY2BGR": 8, "cvtColor": lambda self=None, g=None, code=None: g})()
+        with patch.dict(sys.modules, {"cv2": fake_cv2}), \
+             patch.object(eng, "_load_enrollment", return_value=STORED), \
              patch.object(eng, "_load_models", return_value=(BadDetector(), object())), \
              patch.object(eng, "choose_camera", return_value=2), \
              patch.object(eng, "CameraManager", FakeManager), \
@@ -90,7 +94,9 @@ class ServiceFailureTests(unittest.TestCase):
         frame = np.zeros((8, 8, 3), dtype=np.uint8) + 100
         FakeManager.frames = [frame] * 10
         captured = []
-        with patch.object(eng, "_load_enrollment", return_value=STORED), \
+        fake_cv2 = type("FakeCV2", (), {"COLOR_GRAY2BGR": 8, "cvtColor": lambda self=None, g=None, code=None: g})()
+        with patch.dict(sys.modules, {"cv2": fake_cv2}), \
+             patch.object(eng, "_load_enrollment", return_value=STORED), \
              patch.object(eng, "_load_models", return_value=(BadDetector(), object())), \
              patch.object(eng, "choose_camera", return_value=2), \
              patch.object(eng, "CameraManager", FakeManager), \
@@ -108,7 +114,9 @@ class ServiceFailureTests(unittest.TestCase):
         def boom(*args, **kwargs):
             raise CameraBusy("busy")
 
-        with patch.object(eng, "_load_enrollment", return_value=STORED), \
+        fake_cv2 = type("FakeCV2", (), {"COLOR_GRAY2BGR": 8, "cvtColor": lambda self=None, g=None, code=None: g})()
+        with patch.dict(sys.modules, {"cv2": fake_cv2}), \
+             patch.object(eng, "_load_enrollment", return_value=STORED), \
              patch.object(eng, "_load_models", return_value=(object(), object())), \
              patch.object(eng, "choose_camera", return_value=2), \
              patch.object(eng, "CameraManager", side_effect=boom), \
@@ -116,6 +124,47 @@ class ServiceFailureTests(unittest.TestCase):
             with self.assertRaises(CameraBusy):
                 eng.run_engine(max_frames=1)
         self.assertIn(State.CAMERA_ERROR, captured)
+        self.assertEqual(captured[-1], State.STOPPED)
+
+
+class CameraIdentityChangeTests(unittest.TestCase):
+    def test_identity_change_stops_engine_immediately(self):
+        captured = []
+
+        class Manager:
+            def __init__(self, index, lease_path=None):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def read(self):
+                raise CameraUnavailable("unplugged")
+
+            def reopen(self):
+                raise eng.CameraIdentityChanged("camera identity changed")
+
+            def close(self):
+                pass
+
+            def __exit__(self, *args):
+                self.close()
+
+        fake_cv2 = type("FakeCV2", (), {
+            "COLOR_GRAY2BGR": 8,
+            "cvtColor": lambda self, g, code=None: g,
+        })()
+        with patch.dict(sys.modules, {"cv2": fake_cv2}), \
+             patch.object(eng, "_load_enrollment",
+                          return_value=np.ones(128, dtype=np.float32) / np.sqrt(128)), \
+             patch.object(eng, "_load_models", return_value=(object(), object())), \
+             patch.object(eng, "choose_camera", return_value=2), \
+             patch.object(eng, "CameraManager", Manager), \
+             patch.object(eng, "write_status",
+                          side_effect=lambda state, *a, **kw: captured.append(state)), \
+             patch.object(eng.time, "sleep", return_value=None):
+            eng.run_engine(max_frames=None)
+        self.assertEqual(captured.count(State.CAMERA_ERROR), 10)
         self.assertEqual(captured[-1], State.STOPPED)
 
     def test_headless_enrollment_saves_atomically_and_blocks_overwrite(self):

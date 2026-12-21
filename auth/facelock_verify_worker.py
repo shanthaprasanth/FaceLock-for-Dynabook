@@ -84,14 +84,30 @@ def load_template(template_path):
     return emb / norm
 
 
-def check_hardware_pad(node):
-    """Evaluate genuine PAD availability.
+def check_hardware_pad(node, timeout_ms=2500):
+    """Evaluate genuine PAD availability via facelock.pad provider discovery.
 
     The Dynabook 04f2:b6f0 interface 02 sensor only provides 2D 8-bit GREY frames
     and standard UVCH headers (no depth stream, no structured-light attestation).
     Software frame heuristics are NOT sufficient to defeat IR photo/screen/mask
-    attacks. Therefore this hardware returns PAD_UNAVAILABLE.
+    attacks. Therefore this hardware fails closed with PAD_UNAVAILABLE.
     """
+    try:
+        from facelock.pad import PadDecision, evaluate_pad
+    except ImportError:
+        repo_root = str(pathlib.Path(__file__).resolve().parent.parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        try:
+            from facelock.pad import PadDecision, evaluate_pad
+        except ImportError:
+            return False, "PAD_UNAVAILABLE"
+
+    res = evaluate_pad(node, evidence=None, timeout_ms=timeout_ms)
+    if res.allow_auth:
+        return True, "OK"
+    if res.decision == PadDecision.FAIL:
+        return False, "PAD_FAILED"
     return False, "PAD_UNAVAILABLE"
 
 
@@ -102,9 +118,13 @@ def main():
     parser.add_argument("--model-dir", required=True)
     parser.add_argument("--camera", required=True)
     parser.add_argument("--timeout-ms", type=int, default=2500)
-    parser.add_argument("--require-pad", action="store_true", dest="require_pad")
-    parser.add_argument("--no-require-pad", action="store_false", dest="require_pad")
-    parser.set_defaults(require_pad=True)
+    # Accepted for compatibility with existing invocations. PAD is mandatory in
+    # this deny-only release; there is intentionally no opt-out flag.
+    parser.add_argument(
+        "--require-pad",
+        action="store_true",
+        help="accepted for compatibility; validated PAD is always required",
+    )
     args = parser.parse_args()
 
     node, cam_err = verify_ir_device(args.camera)
@@ -112,11 +132,10 @@ def main():
         print(f"DENY {cam_err}")
         return 1
 
-    if args.require_pad:
-        pad_ok, pad_reason = check_hardware_pad(node)
-        if not pad_ok:
-            print(f"DENY {pad_reason}")
-            return 1
+    pad_ok, pad_reason = check_hardware_pad(node, timeout_ms=args.timeout_ms)
+    if not pad_ok:
+        print(f"DENY {pad_reason}")
+        return 1
 
     stored = load_template(args.template)
     if stored is None:

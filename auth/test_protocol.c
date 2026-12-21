@@ -69,8 +69,8 @@ int main(void)
     res.result = 99;
     assert(!fl_validate_response(&res, &req));
 
-    /* ALLOW without PAD_PASS and REASON_OK must fail closed */
-    res.result = FL_RESULT_ALLOW;
+    /* Deny-only protocol: legacy numeric ALLOW=1 is never a valid result. */
+    res.result = 1;
     res.pad_status = FL_PAD_UNAVAILABLE;
     res.reason = FL_REASON_OK;
     assert(!fl_validate_response(&res, &req));
@@ -79,6 +79,10 @@ int main(void)
     res.reason = FL_REASON_NO_MATCH;
     assert(!fl_validate_response(&res, &req));
 
+    res.result = FL_RESULT_DENY;
+    assert(!fl_validate_response(&res, &req)); /* PAD_PASS is not evidence */
+
+    res.pad_status = FL_PAD_UNAVAILABLE;
     res.reason = FL_REASON_OK;
     assert(fl_validate_response(&res, &req));
 

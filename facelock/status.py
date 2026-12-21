@@ -2,6 +2,8 @@
 
 import json
 import os
+import sys
+import tempfile
 import time
 
 from .paths import LEGACY_STATUS, STATUS
@@ -16,23 +18,32 @@ from .state import (
 )
 
 
+_LEGACY_WARNED = False
+
+
 def _atomic_write(path, payload):
     path = os.fspath(path)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    temp = f"{path}.tmp.{os.getpid()}"
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, temp = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory
+    )
     try:
-        with open(temp, "w", encoding="utf-8") as handle:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
             json.dump(payload, handle)
             handle.flush()
-            os.fsync(handle.fileno())
         os.replace(temp, path)
-    except Exception:
-        try:
-            if os.path.exists(temp):
+        temp = None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if temp is not None:
+            try:
                 os.unlink(temp)
-        except OSError:
-            pass
-        raise
+            except OSError:
+                pass
 
 
 def write_status(state, now, st, score=None, face_count=0, frame_mean=None,
@@ -42,6 +53,7 @@ def write_status(state, now, st, score=None, face_count=0, frame_mean=None,
     This file is for display only. It must never be used as authentication
     evidence by PAM or any privileged component.
     """
+    global _LEGACY_WARNED
     remaining = grace_remaining(now, st) if now is not None else None
     payload = {
         "status": state,
@@ -62,7 +74,17 @@ def write_status(state, now, st, score=None, face_count=0, frame_mean=None,
     }
     _atomic_write(STATUS, payload)
     if compat and os.path.exists(os.path.dirname(LEGACY_STATUS)):
-        _atomic_write(LEGACY_STATUS, payload)
+        try:
+            _atomic_write(LEGACY_STATUS, payload)
+        except OSError:
+            if not _LEGACY_WARNED:
+                print(
+                    f"warning: could not update legacy status {LEGACY_STATUS}; "
+                    "canonical status is still current",
+                    file=sys.stderr,
+                )
+                _LEGACY_WARNED = True
+    return payload
 
 
 def load_status(paths=None):

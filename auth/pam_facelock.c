@@ -119,6 +119,11 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     if (!cfg.enabled)
         return PAM_IGNORE;
 
+    if (!cfg.require_pad) {
+        audit_log(pamh, cfg.log_reason, "facelock", "unknown", 0, "DENY", "pad_policy_disabled");
+        return PAM_AUTH_ERR;
+    }
+
     const char *user = NULL;
     if (pam_get_user(pamh, &user, NULL) != PAM_SUCCESS || !user || !*user)
         return PAM_AUTH_ERR;
@@ -160,9 +165,10 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     uint64_t deadline_ns = req.request_ts_ns + (uint64_t)cfg.timeout_ms * 1000000ULL;
     int fd = connect_with_timeout(cfg.socket_path, (int)cfg.timeout_ms);
     if (fd < 0) {
-        int err = errno;
-        audit_log(pamh, cfg.log_reason, service, user, req.uid, "IGNORE", "helper_unavailable");
-        return (err == ENOENT || err == ECONNREFUSED) ? PAM_IGNORE : PAM_AUTH_ERR;
+        /* Enabled but the privileged helper is unavailable must fail closed.
+         * Returning PAM_IGNORE here would let an all-ignored stack succeed. */
+        audit_log(pamh, cfg.log_reason, service, user, req.uid, "DENY", "helper_unavailable");
+        return PAM_AUTH_ERR;
     }
 
     struct ucred peer;
@@ -215,11 +221,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
         return PAM_AUTH_ERR;
     }
 
-    if (res.result == FL_RESULT_ALLOW && res.pad_status == FL_PAD_PASS && res.reason == FL_REASON_OK) {
-        audit_log(pamh, cfg.log_reason, service, user, req.uid, "ALLOW", "ok");
-        return PAM_SUCCESS;
-    }
-
+    /* Deny-only release: no verified response can return PAM_SUCCESS. */
     audit_log(pamh, cfg.log_reason, service, user, req.uid, "DENY", fl_reason_name(res.reason));
     return PAM_AUTH_ERR;
 }

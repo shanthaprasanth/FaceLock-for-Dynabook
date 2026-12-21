@@ -741,7 +741,7 @@ install_systemd_unit() {
     fi
 
     if ! have_cmd systemctl; then
-        warn "systemctl not found; skipping daemon-reload/enable."
+        warn "systemctl not found; skipping daemon-reload."
         return 0
     fi
 

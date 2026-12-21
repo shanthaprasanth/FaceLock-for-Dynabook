@@ -1,5 +1,6 @@
 """Camera discovery, single-owner lease and lifecycle management."""
 
+import errno
 import fcntl
 import os
 import re
@@ -9,6 +10,20 @@ import time
 from .paths import CAMERA_LEASE, CONFIG_FILE
 
 MAX_PROBE_INDEX = 8
+TARGET_USB_VENDOR = "04f2"
+TARGET_USB_PRODUCT = "b6f0"
+TARGET_USB_INTERFACE = "02"
+
+
+def device_to_index(device_path, max_index=MAX_PROBE_INDEX):
+    """Resolve a strict ``/dev/videoN`` path to its integer camera index."""
+    match = re.fullmatch(r"/dev/video(\d+)", str(device_path).strip())
+    if not match:
+        raise ValueError(f"unsupported camera device path: {device_path!r}")
+    index = int(match.group(1))
+    if index > int(max_index):
+        raise ValueError(f"camera index {index} exceeds configured maximum {max_index}")
+    return index
 
 
 class CameraBusy(RuntimeError):
@@ -17,6 +32,10 @@ class CameraBusy(RuntimeError):
 
 class CameraUnavailable(RuntimeError):
     """The requested camera could not be opened or read."""
+
+
+class CameraIdentityChanged(CameraUnavailable):
+    """The device node now refers to a different camera than at open time."""
 
 
 class CameraLease:
@@ -34,12 +53,26 @@ class CameraLease:
         if self.held:
             return self
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
+            fd = os.open(
+                self.path,
+                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+                0o600,
+            )
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise CameraUnavailable(
+                    f"camera lease is not a regular file: {self.path}"
+                ) from exc
+            raise
+        try:
+            os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             os.close(fd)
-            raise CameraBusy(f"camera lease busy: {self.path}") from exc
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                raise CameraBusy(f"camera lease busy: {self.path}") from exc
+            raise
         self.fd = fd
         return self
 
@@ -294,6 +327,31 @@ def choose_camera(config=None, cameras=None, explicit_index=None):
     return pool[0]["index"]
 
 
+def _is_target_identity(ident):
+    """True when metadata identifies the known Dynabook IR camera (VID/PID/if)."""
+    return (
+        (ident.get("vendor_id") or "").lower() == TARGET_USB_VENDOR
+        and (ident.get("product_id") or "").lower() == TARGET_USB_PRODUCT
+        and (ident.get("interface") or "").lower() == TARGET_USB_INTERFACE
+    )
+
+
+def _same_target_identity(current, expected):
+    if not current:
+        # udevadm metadata unavailable: cannot prove substitution, but the
+        # original device was already verified as the target at open time.
+        return True
+    return (
+        (current.get("vendor_id") or "").lower() == (expected.get("vendor_id") or "").lower()
+        and (current.get("product_id") or "").lower() == (expected.get("product_id") or "").lower()
+        and (current.get("interface") or "").lower() == (expected.get("interface") or "").lower()
+    ) and not (
+        (current.get("serial") or "")
+        and (expected.get("serial") or "")
+        and (current.get("serial") or "").lower() != (expected.get("serial") or "").lower()
+    )
+
+
 class CameraManager:
     """Open/close a camera under a shared single-owner lease."""
 
@@ -304,8 +362,9 @@ class CameraManager:
         self.height = height
         self.fps = fps
         self.cap = None
+        self.expected_identity = None
 
-    def _open_capture(self):
+    def _open_capture(self, verify_identity=True):
         import cv2
 
         cap = cv2.VideoCapture(self.index)
@@ -318,6 +377,10 @@ class CameraManager:
         if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         time.sleep(0.05)
+        if verify_identity:
+            ident = _usb_identity(self.index)
+            if _is_target_identity(ident):
+                self.expected_identity = ident
         return cap
 
     def __enter__(self):
@@ -337,7 +400,13 @@ class CameraManager:
             except Exception:
                 pass
             self.cap = None
-        self.cap = self._open_capture()
+        if self.expected_identity is not None:
+            current = _usb_identity(self.index)
+            if not _same_target_identity(current, self.expected_identity):
+                raise CameraIdentityChanged(
+                    f"camera identity changed on /dev/video{self.index}; refusing to reuse"
+                )
+        self.cap = self._open_capture(verify_identity=False)
         return self
 
     def read(self):

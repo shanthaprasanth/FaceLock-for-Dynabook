@@ -1,6 +1,6 @@
 # FaceLock implementation report
 
-## Phase 1 — Rename (in progress by design)
+## Phase 1 — Rename (completed)
 
 Done:
 - New package `facelock/` with app name FaceLock, project FaceLock-for-Dynabook,
@@ -13,8 +13,9 @@ Done:
 - User-facing strings in legacy scripts rebranded to FaceLock.
 - hyprlock label and Hyprland `Super+L` binding now use `facelock`.
 
-Not done (intentionally): project directory rename. It stays
-`/home/shan/aegis-face` until final testing is complete.
+The canonical project directory is `~/FaceLock-for-Dynabook`. The historical
+`/home/shan/aegis-face` path appears only in migration/compatibility notes;
+no active launcher or service depends on it.
 
 ## Phase 2 — Installer
 

@@ -9,6 +9,10 @@ FaceLock is a **visual status tool only**.
 - `facelock/security.py` deliberately fails closed: `face_auth_decision()` always
   returns `DENY`, and `status_is_authentication_evidence()` is always false.
 - No PAM module, PAM config change, or greeter patch is installed.
+- Source code for a native PAM/daemon prototype exists under `auth/`, but its
+  protocol is deny-only: no response can represent success, `FL_PAD_PASS` is
+  rejected, and plain-text verifier output never authorizes authentication.
+  No installer or updater step installs or enables it.
 - Fingerprint (`pam_fprintd`) and password authentication remain unchanged.
 - Face authentication is not enabled during installation and requires explicit
   user consent plus an independent security review before it could ever be
@@ -59,4 +63,14 @@ FaceLock is secure.
   attestation object;
 - fingerprint/password fallback availability is preserved;
 - no `facelock` or `pam_python` entry exists in the local PAM services used by
-  hyprlock and greetd.
+  hyprlock and greetd;
+- `face_auth_decision()` still returns `DENY` when `FACE_AUTH_ENABLED` is
+  monkeypatched true and a fake PAD result claims `allow_auth=True`.
+
+`tests/test_auth_ipc.py` and `tests/test_auth_security_audit.py` additionally
+cover forged ALLOW/PAD_PASS, wrong nonce, replay, unsafe socket/config/verifier,
+malformed output, timeout, disabled auth, missing daemon, and worker failure
+paths. All expected authentication outcomes are `PAM_AUTH_ERR` or `PAM_IGNORE`;
+none is `PAM_SUCCESS`. An enabled service with a missing or unreachable helper
+returns `PAM_AUTH_ERR` (fail closed); a disabled service returns `PAM_IGNORE`
+(abstain). `PAM_IGNORE` is never returned for an enabled authentication attempt.

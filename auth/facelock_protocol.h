@@ -27,9 +27,9 @@ enum fl_message_type {
     FL_MSG_AUTH_RESPONSE = 2
 };
 
+/* Deny-only release: no response may represent a successful face unlock. */
 enum fl_auth_result {
-    FL_RESULT_DENY = 0,
-    FL_RESULT_ALLOW = 1
+    FL_RESULT_DENY = 0
 };
 
 enum fl_pad_status {

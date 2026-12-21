@@ -235,5 +235,49 @@ class CameraConfigTests(unittest.TestCase):
                     self.assertEqual(len(FakeCapture.instances), 2)
 
 
+class CameraLeaseHardeningTests(unittest.TestCase):
+    def test_lease_symlink_is_rejected_not_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = Path(tmp) / "victim"
+            victim.write_text("keep", encoding="utf-8")
+            lease = Path(tmp) / "camera.lock"
+            lease.symlink_to(victim)
+            with self.assertRaises(CameraUnavailable):
+                CameraLease(lease).acquire()
+            self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+            self.assertTrue(lease.is_symlink())
+
+
+class CameraReopenIdentityTests(unittest.TestCase):
+    TARGET = {"vendor_id": "04f2", "product_id": "b6f0", "serial": "0001", "interface": "02"}
+    OTHER = {"vendor_id": "04f2", "product_id": "b6f0", "serial": "0002", "interface": "02"}
+
+    def test_reopen_rejects_camera_identity_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(sys.modules, {"cv2": fake_cv2()}), \
+                 patch("facelock.camera._usb_identity", side_effect=[self.TARGET, self.OTHER]):
+                cam = CameraManager(2, lease_path=Path(tmp) / "camera.lock")
+                try:
+                    with cam:
+                        self.assertIsNotNone(cam.expected_identity)
+                        with self.assertRaises(CameraUnavailable):
+                            cam.reopen()
+                finally:
+                    cam.close()
+                self.assertFalse(cam.lease.held)
+
+    def test_reopen_allows_when_metadata_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(sys.modules, {"cv2": fake_cv2()}), \
+                 patch("facelock.camera._usb_identity", side_effect=[self.TARGET, {}]):
+                cam = CameraManager(2, lease_path=Path(tmp) / "camera.lock")
+                try:
+                    with cam:
+                        cam.reopen()
+                        self.assertIsNotNone(cam.cap)
+                finally:
+                    cam.close()
+
+
 if __name__ == "__main__":
     unittest.main()

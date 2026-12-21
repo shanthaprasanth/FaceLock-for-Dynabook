@@ -180,9 +180,21 @@ class AuthArchitectureTests(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
-    def test_missing_socket_returns_pam_ignore(self):
+    def test_enabled_missing_socket_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             _, conf, sock, *_ = self._setup_sandbox(tmp, enabled=True)
+            self.assertFalse(sock.exists())
+            pam = subprocess.run(
+                [str(AUTH_DIR / "test_pam_harness"), str(conf), self.user, "hyprlock"],
+                capture_output=True, text=True, timeout=10,
+            )
+            # Enabled but helper absent must not abstain: PAM_IGNORE could let
+            # an all-ignored authentication stack succeed.
+            self.assertEqual(pam.stdout.strip(), "PAM_AUTH_ERR")
+
+    def test_disabled_missing_socket_returns_pam_ignore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, conf, sock, *_ = self._setup_sandbox(tmp, enabled=False)
             self.assertFalse(sock.exists())
             pam = subprocess.run(
                 [str(AUTH_DIR / "test_pam_harness"), str(conf), self.user, "hyprlock"],
@@ -317,7 +329,7 @@ class AuthArchitectureTests(unittest.TestCase):
                 if proc.stderr:
                     proc.stderr.close()
 
-    def test_allow_requires_pad_pass_and_valid_nonce(self):
+    def test_allow_claims_never_authorize(self):
         with tempfile.TemporaryDirectory() as tmp:
             # Verifier claiming ALLOW without PAD_PASS must still be denied
             _, conf, sock, _, _, _, verifier = self._setup_sandbox(
@@ -332,16 +344,17 @@ class AuthArchitectureTests(unittest.TestCase):
                 )
                 self.assertEqual(pam.stdout.strip(), "PAM_AUTH_ERR")
 
-                # Verifier returning ALLOW PAD_PASS succeeds end-to-end
+                # Fail closed: a plain-text ALLOW PAD_PASS token is not authenticated
+                # hardware PAD evidence and must NEVER authorize authentication.
                 verifier.write_text("#!/bin/sh\necho 'ALLOW PAD_PASS'\n")
                 verifier.chmod(0o700)
-                pam_ok = subprocess.run(
+                pam_fake_allow = subprocess.run(
                     [str(AUTH_DIR / "test_pam_harness"), str(conf), self.user, "hyprlock"],
                     capture_output=True, text=True, timeout=10,
                 )
-                self.assertEqual(pam_ok.stdout.strip(), "PAM_SUCCESS")
+                self.assertEqual(pam_fake_allow.stdout.strip(), "PAM_AUTH_ERR")
 
-                # Root or unknown user in PAM must be denied even if verifier allows
+                # Root or unknown user in PAM must be denied even if verifier output is spoofed
                 pam_root = subprocess.run(
                     [str(AUTH_DIR / "test_pam_harness"), str(conf), "root", "hyprlock"],
                     capture_output=True, text=True, timeout=10,
