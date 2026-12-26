@@ -1,0 +1,21 @@
+# FaceLock-for-Dynabook reference configuration
+# Target hardware: Dynabook Portégé X40-J (PPH13G-07000LE1)
+# Camera: Chicony USB 04f2:b6f0 (IR sensor)
+# Backend: Gaze >= 0.7.0 (pam_gaze.so)
+
+[hardware]
+vendor = "Dynabook Inc."
+product_name = "PORTEGE X40-J"
+product_sku = "PPH13G"
+camera_usb_id = "04f2:b6f0"
+
+[gaze]
+min_version = "0.7.0"
+pam_module = "pam_gaze.so"
+pam_control = "[success=done default=ignore]"
+require_liveness = true
+
+[security]
+preserve_password_fallback = true
+preserve_fingerprint_fallback = true
+modify_sudo = false

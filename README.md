@@ -1,195 +1,156 @@
-# FaceLock
+# FaceLock-for-Dynabook
 
-> [!WARNING]
-> **Project status: WORK IN PROGRESS (WIP)**
->
-> FaceLock-for-Dynabook is actively under development. Features, interfaces, and experimental components may change. The current release provides visual face recognition status only; it cannot authenticate users or unlock the system. Experimental PAD is research-only and is not validated for real-world authentication. Fingerprint and password login remain the supported authentication methods.
+Windows Hello-style IR face authentication integration for the **Dynabook Portégé X40-J** on Linux, powered by [Gaze](https://gaze.gundulabs.com) (`>= 0.7.0`).
 
-**Application:** FaceLock
-**Project / repository:** FaceLock-for-Dynabook
-**Command and service prefix:** `facelock`
-
-FaceLock is a local face-recognition **status display** for Linux lock screens.
-It uses an IR camera with OpenCV YuNet detection and SFace recognition, and
-reports one of four visual states. It does **not** unlock your screen, does not
-touch PAM, and is not an authentication mechanism.
-
-The project directory is `/home/shan/FaceLock-for-Dynabook`. Existing enrollment
-data and ONNX models are preserved and copied, never moved or deleted.
+> **Hardware Scope:** This project is built and validated specifically for the **Dynabook Portégé X40-J** (`PPH13G-07000LE1`) with its integrated **Chicony USB `04f2:b6f0`** IR camera. It does not claim compatibility with arbitrary laptops or webcams.
 
 ---
 
-## What FaceLock does
+## Supported Hardware
 
-- Runs a background recognition engine (`facelock-ir.service`).
-- Filters dark IR pulse frames and keeps a short monotonic identity grace.
-- Shows recognition state in hyprlock. `SIM` is the raw SFace cosine similarity
-  (not a calibrated probability); the decision threshold is 0.70.
-
-| Engine state | Lock-screen text |
-|---|---|
-| `IDENTITY_MATCH` | `IDENTITY MATCHED` |
-| `UNKNOWN` | `UNKNOWN PERSON` |
-| `VERIFYING` | `VERIFYING IDENTITY` |
-| `NO_FACE` | `LOOKING FOR FACE` |
-
-- Writes status to `~/.local/share/facelock/status-ir.json` and, for backwards
-  compatibility, to `~/.local/share/aegis-face/status-ir.json`.
-- Keeps fingerprint and password authentication exactly as before.
-
-## Experimental 2D-IR PAD (non-authenticating)
-
-FaceLock includes an **EXPERIMENTAL** software PAD research module for the built-in 2D GREY IR camera (`04f2:b6f0`, `/dev/video2`). It computes weak liveness/spoof-suspicion signals (temporal consistency, landmark motion/blink/pose proxies, optical-flow when available, IR/texture stats, randomized challenge planning) and exposes:
-
-```sh
-facelock pad-check --json --experimental
-facelock pad-evaluate --json --benchmark
-facelock pad-evaluate --json --camera --device /dev/video2 --frames 10 --seconds 3
-```
-
-`--camera` captures a short bounded real-IR sequence, converts genuine frames to
-validated `FrameObservation` objects using YuNet, and reports the experimental
-decision with `authenticates: false`. It does not save frames, does not store
-landmarks, and reports missing face/landmark/optical-flow signals explicitly.
-
-This is **not** hardware-backed PAD and **not** an authentication decision. Real-world FAR/FRR are NOT MEASURED.
-
-## What FaceLock does NOT do
-
-- It does not implement face unlock.
-- It does not modify PAM services.
-- It does not patch GDM, SDDM or Noctalia Greeter.
-- It does not treat any status file as proof of identity.
-- It does not treat experimental PAD output as authentication evidence.
-
-See `SECURITY.md` and `GREETER_INTEGRATION.md`.
+| Component | Expected Value |
+| :--- | :--- |
+| **Laptop** | Dynabook Portégé X40-J (`PPH13G`) |
+| **Camera USB ID** | `04f2:b6f0` (Chicony Electronics Co., Ltd Web Camera - HD) |
+| **IR Sensor** | Dynamic V4L2 greyscale (`GREY`) capture node (typically `/dev/video2`) |
+| **Backend** | Gaze `>= 0.7.0` (`pam_gaze.so`, IR authentication + liveness enabled) |
 
 ---
 
-## Requirements
+## Supported Linux Distributions
 
-- Arch Linux / CachyOS, Debian / Ubuntu, or Fedora.
-- Python 3 with `venv` and `pip`.
-- OpenCV with YuNet/SFace ONNX models (installed by the installer).
-- `v4l2-ctl` (v4l-utils) for camera detection.
-- An IR camera; development host uses `/dev/video2`.
+| Distribution | Package Manager | PAM Directory | Status |
+| :--- | :--- | :--- | :--- |
+| **CachyOS** | `pacman` | `/etc/pam.d` | **Tested** (with `greetd` + Noctalia Greeter) |
+| **Arch Linux** | `pacman` | `/etc/pam.d` | Supported (mock-tested; shares CachyOS PAM layout) |
+| **Fedora** | `dnf` | `/etc/pam.d` | Supported (mock-tested; live test pending) |
+| **openSUSE** (Tumbleweed / Leap) | `zypper` | `/etc/pam.d` | Supported (mock-tested; live test pending) |
+| **Debian** | `apt` | `/etc/pam.d` | Supported (mock-tested; live test pending) |
+| **Ubuntu** | `apt` | `/etc/pam.d` | Supported (mock-tested; live test pending) |
 
-## Install
+---
 
-From the project directory:
+## Supported Display Managers
 
-```sh
+| Display Manager | PAM Service File | Status & Notes |
+| :--- | :--- | :--- |
+| **greetd** (incl. Noctalia Greeter) | `/etc/pam.d/greetd` | **Tested on CachyOS**. Preserves `pam_securetty.so`, `pam_nologin.so`, `pam_fprintd.so`, and `system-local-login`. |
+| **GDM** | `/etc/pam.d/gdm-face` | **Dedicated architecture** (mock-tested; live GDM test pending). Uses `integrations/gdm/`, requires `gaze-gnome-extension` (`gaze@gundulabs.com`, GNOME Shell 45–51) and Gaze `>= 0.7.0`. Never modifies `gdm-password` or `gdm-fingerprint`. See [docs/GDM_INTEGRATION.md](docs/GDM_INTEGRATION.md). |
+| **SDDM** | `/etc/pam.d/sddm` | **Experimental/unverified**. No service-specific Gaze PAM configuration is documented by Gaze 0.7.0; do not treat as supported until independently verified. |
+---
+
+## Dependencies
+
+- **Gaze `>= 0.7.0`** (`gaze`, `gazed`, `pam_gaze.so`) — must be installed from your distribution's official/trusted package source. `install.sh` will **never** silently download or install Gaze from untrusted sources.
+- `python3` (standard on all supported distributions)
+- `bash` (`>= 4.0`)
+- Optional helper tools (can be installed with `--install-deps`):
+  - `pamtester` (for testing PAM authentication safely)
+  - `v4l-utils` (`v4l2-ctl`, for verifying IR `GREY` capture capabilities)
+
+---
+
+## Installation (Fish Shell)
+
+1. Run the compatibility check and dry-run first:
+```fish
 cd ~/FaceLock-for-Dynabook
-./install.sh --dry-run          # review actions first
-./install.sh                    # asks before installing anything
+./install.sh --dry-run
 ```
 
-Non-interactive / CI:
-
-```sh
-./install.sh --yes
-```
-
-Useful overrides:
-
-```sh
-FACELOCK_DATA_DIR=~/.local/share/facelock ./install.sh
-FACELOCK_BIN_DIR=~/.local/bin ./install.sh
-FACELOCK_PYTHON=/path/to/python ./install.sh
-```
-
-The installer detects the distribution and package manager, asks consent before
-installing dependencies, creates an isolated venv, copies enrollment data if
-needed, detects cameras, writes config only when absent (or with `--force`),
-configures hyprlock only when detected, and installs the user service and
-desktop launcher.
-
-## Update
-
-```sh
+2. Run the installer with `sudo`:
+```fish
 cd ~/FaceLock-for-Dynabook
-./update.sh
+sudo ./install.sh
 ```
 
-Updates preserve enrollment, config and the venv. The service is restarted only
-if it was active before.
+To also install missing helper packages (`pamtester`, `v4l-utils`):
+```fish
+sudo ./install.sh --install-deps
+```
 
-## Uninstall
+`install.sh` will:
+- Detect your OS, Dynabook hardware, Chicony IR camera node, Gaze version, liveness setting, and display manager.
+- Back up the target PAM file to `/var/lib/facelock/backups/` with SHA-256 tracking.
+- Idempotently insert `auth [success=done default=ignore] pam_gaze.so` after pre-checks and before fingerprint/password stacks.
+- Roll back automatically if any step fails.
 
-```sh
+---
+
+## Face Enrollment (via Gaze)
+
+FaceLock does not maintain its own face database or visual recognition engine. Enroll and manage your IR face profile directly with Gaze:
+
+```fish
+sudo gaze setup
+```
+Or to add/list faces:
+```fish
+gaze add-face
+gaze list-faces
+```
+
+---
+
+## Testing Face Login
+
+Test the display manager PAM stack without logging out:
+
+```fish
+pamtester greetd "$USER" authenticate
+```
+
+Expected output on face match:
+```text
+Face Verified.
+pamtester: successfully authenticated
+```
+
+---
+
+## Uninstallation (Fish Shell)
+
+Preview what will be restored:
+```fish
+cd ~/FaceLock-for-Dynabook
 ./uninstall.sh --dry-run
-./uninstall.sh --keep-data      # default: keep enrollment/config
-./uninstall.sh --purge-data --yes   # explicitly delete FaceLock data
 ```
 
-A rollback manifest is written to
-`~/.local/share/facelock/uninstall-rollback.json`. hyprlock config is restored
-from its `.facelock-bak-*` backup when a FaceLock marker is present.
-
----
-
-## Daily use
-
-```sh
-facelock status                 # one line
-facelock status --watch         # live output
-facelock status --json          # raw status
-facelock camera-check           # list cameras and IR candidates
-facelock camera-info --json     # read-only V4L2/USB metadata for one device
-facelock camera-test --json     # bounded camera read test, no face detection
-facelock verify --json          # bounded visual-only recognition check
-facelock config-check --json    # read-only config/data validation
-facelock service-status --json  # read-only user service state
-facelock diag                   # diagnostics (alias: diagnostics)
-facelock migrate                # re-run data migration (non-destructive)
-facelock enroll --force         # intentionally overwrite enrollment
-```
-
-All commands are visual-only. `verify` never unlocks the session; `camera-test`,
-`verify`, and `pad-evaluate --camera` are frame- and time-bounded and release the
-camera lease on exit.
-
-See `INSTALL.md`, `TROUBLESHOOTING.md`, `DEVELOPMENT.md`,
-`HARDWARE_LIMITATIONS.md`, `PAD_ANALYSIS.md`, `SECURITY.md`, and `CHANGELOG.md`.
-
-Lock with the FaceLock camera lifecycle:
-
-```sh
-facelock lock                   # runs hyprlock; camera stops on exit
-```
-
-On Hyprland the `Super+L` binding now runs `facelock lock`. The old
-`~/FaceLock-for-Dynabook/lock-launcher.sh` remains as a compatibility shim.
-
-## Tests
-
-```sh
+Uninstall FaceLock-managed PAM changes and restore backups:
+```fish
 cd ~/FaceLock-for-Dynabook
-./tests/run_all.sh
+sudo ./uninstall.sh
 ```
 
-This runs Python compilation, the legacy state tests (12 tests), all FaceLock unit & security tests (139 tests, including enrollment persistence, status-file, camera-lease/identity, PAM fail-closed and PAD regressions), a clean-capable C auth build/protocol test, and shell syntax checks. Individual suites can also be run with
-`python -m unittest discover -s tests -v`.
+`uninstall.sh` preserves Gaze, your enrolled face templates, password login, fingerprint login, and any unrelated or newer user PAM edits.
 
 ---
 
-## Integration status
+## Running Automated Tests
 
-| Target | Visual status | Real face authentication |
-|---|---|---|
-| hyprlock (Hyprland) | Supported | Not supported (status only) |
-| Generic lock screen reading a text file | Partial | Not supported |
-| Noctalia Greeter 1.7.2 (greetd) | Unsupported | Not implemented |
-| GDM | Unsupported | Not implemented |
-| SDDM themes | Cosmetic only | Not implemented |
+All automated tests use isolated temporary `FACELOCK_ROOT` directories and never touch `/etc/pam.d`:
 
-## Security limitations
+```fish
+cd ~/FaceLock-for-Dynabook
+python3 tests/run_tests.py
+```
 
-FaceLock is not secure authentication. A user-writable status file can be
-forged; no privileged authenticator is installed; experimental PAD is isolated
-and non-authenticating; the 2D IR camera has no verified depth or hardware
-liveness channel. Face authentication is **disabled**, the auth protocol has no
-ALLOW result, and every policy decision fails closed. Fingerprint and password
-remain available. See `SECURITY.md` and `HARDWARE_LIMITATIONS.md` for the design
-requirements and hardware limits that would need to change before considering
-real face unlock.
+---
+
+## Troubleshooting
+
+- **Daemon not running**: Ensure `gazed` is enabled and active:
+  ```fish
+  sudo systemctl enable --now gazed
+  gaze doctor
+  ```
+- **Wrong `/dev/video*` node**: `scripts/detect-hardware.sh` dynamically finds the V4L2 node supporting `GREY` capture. Verify `/etc/gaze/config.toml` has `ir = "/dev/video2"` (or whichever node `detect-hardware.sh` reports).
+- **Keyring / KWallet stays locked after face login**: Face authentication bypasses typing your password, so PAM keyring modules cannot decrypt your keyring with a password. Use Gaze's TPM-backed keyring enrollment (`sudo gaze keyring` or `sudo gaze keyring --kwallet`).
+
+---
+
+## Security Limitations
+
+- **IR + Liveness Required**: FaceLock requires Gaze `[liveness] enabled = true` and refuses to install if liveness is disabled.
+- **Physical / Root Threat Model**: As noted by `gaze doctor`, TPM-sealed templates and keyring credentials on an unlocked system (or without full-disk encryption) can be accessed by root or offline attacks if the disk is unencrypted. Always use full-disk encryption (LUKS).
+- **No `sudo` PAM Modification**: FaceLock intentionally does **not** modify `/etc/pam.d/sudo` or `system-auth` / `common-auth`.

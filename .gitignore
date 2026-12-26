@@ -1,27 +1,44 @@
-.aider*
+# Python caches and bytecode
 __pycache__/
 *.py[cod]
+*$py.class
 .pytest_cache/
-.venv/
-venv/
 .mypy_cache/
 .ruff_cache/
-/auth/facelock-authd
-/auth/facelock_protocol.o
-/auth/pam_facelock.so
-/auth/test_protocol
-/auth/test_pam_harness
 
-# Local recovery and temporary backups
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Runtime state, logs, and local backups
+var/
+backups/
 *.bak
-*.backup
-*.prefacelock-*
-*.pre-*
-*.stability-backup*
-*.facelock-backup
-/backups/audit-fix-20261218/*.o
-/backups/audit-fix-20261218/*.so
-/backups/audit-fix-20261218/test_protocol
-*.bak-*
-*-backup
 *.bak.*
+*.log
+manifest.json
+facelock.conf
+
+# Credentials, private keys, and secrets
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*secret*
+*credential*
+id_rsa*
+id_ed25519*
+
+# OS and editor metadata
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+.vscode/
+.idea/
