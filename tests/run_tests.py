@@ -204,9 +204,11 @@ class TestFaceLock(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("Unsupported hardware", res.stderr)
 
-    def test_missing_gaze(self):
+    def test_missing_gaze_without_mock_installer_fails_closed(self):
         with tempfile.TemporaryDirectory() as td:
             env = make_mock_root(Path(td), with_gaze=False)
+            pam_file = Path(env["FACELOCK_ROOT"]) / "etc/pam.d/greetd"
+            before = pam_file.read_text(encoding="utf-8")
             res = subprocess.run(
                 [str(PROJECT_DIR / "install.sh")],
                 env=env,
@@ -214,7 +216,9 @@ class TestFaceLock(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(res.returncode, 0)
-            self.assertIn("Gaze >= 0.7.0 is required", res.stderr)
+            self.assertIn("Refusing official Gaze installation under non-root FACELOCK_ROOT", res.stderr)
+            self.assertIn("FaceLock integration was NOT started", res.stderr)
+            self.assertEqual(pam_file.read_text(encoding="utf-8"), before)
 
     def test_display_manager_detection(self):
         for dm, expected_pam in [("greetd", "greetd"), ("gdm", "gdm-face"), ("sddm", "sddm")]:
@@ -1555,6 +1559,750 @@ class TestGdmHardening(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertFalse(gdm_face.exists())
             self.assertFalse(manifest.exists())
+
+
+class TestGazeFirstInstallation(unittest.TestCase):
+    """Mocked tests proving Gaze >= 0.7.0 installation/verification is the first
+    installation operation, dry-run is non-mutating, and no live PAM is touched.
+    """
+
+    @staticmethod
+    def _install_gaze_installer_mock(env: dict[str, str]) -> Path:
+        """Create an executable stand-in for scripts/install-gaze.sh's mock hook.
+
+        It logs its invocation and the PAM state at the exact moment it runs,
+        then populates the mocked Gaze binary, pam_gaze.so and (only when absent)
+        a default Gaze config. Failures and config clobbering are opt-in for
+        negative-path tests.
+        """
+        tmp = Path(env["FACELOCK_ROOT"]).parent
+        mock = tmp / "mock_gaze_installer"
+        body = r"""#!/usr/bin/env bash
+set -euo pipefail
+log() { if [[ -n "${FACELOCK_MOCK_LOG:-}" ]]; then printf '%s\n' "$*" >>"$FACELOCK_MOCK_LOG"; fi; }
+log "gaze-installer $*"
+pam_file="${FACELOCK_ROOT}/etc/pam.d/greetd"
+if [[ -f "$pam_file" ]] && grep -q "pam_gaze.so" "$pam_file"; then
+    log "gaze-installer: pam_gaze_present_before_install=true"
+else
+    log "gaze-installer: pam_gaze_present_before_install=false"
+fi
+face_file="${FACELOCK_ROOT}/etc/pam.d/gdm-face"
+if [[ -f "$face_file" ]]; then
+    log "gaze-installer: gdm_face_present_before_install=true"
+else
+    log "gaze-installer: gdm_face_present_before_install=false"
+fi
+if [[ "${FACELOCK_MOCK_GAZE_INSTALL_FAIL:-0}" == "1" ]]; then
+    log "gaze-installer: failed"
+    exit 1
+fi
+mkdir -p "${FACELOCK_ROOT}/usr/lib/security" "${FACELOCK_ROOT}/etc/gaze"
+echo ELF >"${FACELOCK_ROOT}/usr/lib/security/pam_gaze.so"
+cat >"${FACELOCK_MOCK_GAZE_BIN}" <<'GAZE_EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "--version" ]]; then echo "gaze __GAZE_VERSION__"; exit 0; fi
+if [[ "$1" == "list-faces" ]]; then echo "__GAZE_FACES__"; exit 0; fi
+GAZE_EOF
+chmod 755 "${FACELOCK_MOCK_GAZE_BIN}"
+cfg="${FACELOCK_ROOT}/etc/gaze/config.toml"
+if [[ "${FACELOCK_MOCK_GAZE_DELETE_CONFIG:-0}" == "1" ]]; then
+    rm -f "$cfg"
+elif [[ "${FACELOCK_MOCK_GAZE_REPLACE_CONFIG:-0}" == "1" ]]; then
+    # Replace with the opposite file type while keeping the exact same bytes.
+    if [[ -L "$cfg" ]]; then
+        cp -L -- "$cfg" "${cfg}.new"
+        rm -f "$cfg"
+        mv -- "${cfg}.new" "$cfg"
+    elif [[ -f "$cfg" ]]; then
+        mv -- "$cfg" "${cfg}.bytes"
+        ln -s "${cfg}.bytes" "$cfg"
+    fi
+elif [[ "${FACELOCK_MOCK_GAZE_CLOBBER_CONFIG:-0}" == "1" ]]; then
+    printf '[cameras]\nir = "/dev/video2"\n[liveness]\nenabled = true\n' >"$cfg"
+elif [[ ! -e "$cfg" && "${FACELOCK_MOCK_GAZE_NO_CREATE_CONFIG:-0}" != "1" ]]; then
+    printf '[cameras]\nir = "/dev/video2"\n[liveness]\nenabled = %s\n' "${FACELOCK_MOCK_GAZE_LIVENESS:-true}" >"$cfg"
+fi
+log "gaze-installer: done"
+"""
+        body = body.replace("__GAZE_VERSION__", env.get("FACELOCK_MOCK_GAZE_INSTALL_VERSION", "0.7.0"))
+        body = body.replace("__GAZE_FACES__", env.get("FACELOCK_MOCK_GAZE_FACES", "default"))
+        mock.write_text(body, encoding="utf-8")
+        mock.chmod(0o755)
+        env["FACELOCK_MOCK_GAZE_INSTALLER"] = str(mock)
+        return mock
+
+    def test_installer_step_order_gaze_before_hardware_dm_and_adapter(self):
+        text = (PROJECT_DIR / "install.sh").read_text(encoding="utf-8")
+        gaze_call = text.index('bash "${PROJECT_DIR}/scripts/install-gaze.sh"')
+        hw_call = text.index('"${PROJECT_DIR}/scripts/detect-hardware.sh"')
+        dm_call = text.index('"${PROJECT_DIR}/scripts/detect-display-manager.sh"')
+        adapter_call = text.index('bash "$ADAPTER"')
+        self.assertLess(gaze_call, hw_call)
+        self.assertLess(gaze_call, dm_call)
+        self.assertLess(gaze_call, adapter_call)
+        self.assertLess(hw_call, adapter_call)
+        self.assertLess(dm_call, adapter_call)
+        # Rollback must not be armed until after Gaze verification and integration start.
+        self.assertLess(gaze_call, text.index('ROLLBACK_ARMED="true"'))
+
+    def test_gaze_installed_before_greetd_integration(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = make_mock_root(Path(td), with_gaze=False)
+            log = Path(td) / "mock_log.txt"
+            env["FACELOCK_MOCK_LOG"] = str(log)
+            self._install_gaze_installer_mock(env)
+            root = Path(env["FACELOCK_ROOT"])
+            pam_file = root / "etc/pam.d/greetd"
+            before = pam_file.read_text(encoding="utf-8")
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines[0], "gaze-installer --yes --no-pam")
+            self.assertIn("gaze-installer: pam_gaze_present_before_install=false", lines)
+            self.assertIn("gaze-installer: gdm_face_present_before_install=false", lines)
+            self.assertIn("gaze-installer: done", lines)
+            self.assertTrue((root / "usr/lib/security/pam_gaze.so").is_file())
+            self.assertIn("pam_gaze.so", pam_file.read_text(encoding="utf-8"))
+            self.assertNotEqual(pam_file.read_text(encoding="utf-8"), before)
+            self.assertIn("Completed operations:", res.stdout)
+            self.assertIn("Installed/upgraded Gaze via official installer", res.stdout)
+            self.assertIn("Manual Gaze setup required", res.stdout)
+
+    def test_gaze_installed_before_gdm_integration(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = TestGdmArchitecture()._gdm_env(td, os_id="cachyos", os_like="arch")
+            root = Path(env["FACELOCK_ROOT"])
+            # Simulate missing Gaze while keeping all GDM/GNOME mocks intact.
+            Path(env["FACELOCK_MOCK_GAZE_BIN"]).unlink()
+            (root / "usr/lib/security/pam_gaze.so").unlink()
+            log = Path(env["FACELOCK_MOCK_LOG"])
+            self._install_gaze_installer_mock(env)
+            gdm_pw = root / "etc/pam.d/gdm-password"
+            pw_before = gdm_pw.read_bytes()
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines[0], "gaze-installer --yes --no-pam")
+            self.assertIn("gaze-installer: pam_gaze_present_before_install=false", lines)
+            self.assertIn("gaze-installer: gdm_face_present_before_install=false", lines)
+            self.assertIn("gaze-installer: done", lines)
+            self.assertGreater(lines.index("dconf update"), lines.index("gaze-installer: done"))
+            self.assertTrue((root / "etc/pam.d/gdm-face").is_file())
+            self.assertTrue((root / "etc/dconf/db/gdm.d/99-gaze").is_file())
+            self.assertEqual(gdm_pw.read_bytes(), pw_before)
+
+    def test_gaze_install_failure_stops_before_facelock_integration(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = make_mock_root(Path(td), with_gaze=False)
+            log = Path(td) / "mock_log.txt"
+            env["FACELOCK_MOCK_LOG"] = str(log)
+            env["FACELOCK_MOCK_GAZE_INSTALL_FAIL"] = "1"
+            self._install_gaze_installer_mock(env)
+            root = Path(env["FACELOCK_ROOT"])
+            pam_file = root / "etc/pam.d/greetd"
+            before = pam_file.read_text(encoding="utf-8")
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Official Gaze installation failed", res.stderr)
+            self.assertIn("FaceLock integration was NOT started", res.stderr)
+            self.assertFalse((root / "usr/lib/security/pam_gaze.so").exists())
+            self.assertEqual(pam_file.read_text(encoding="utf-8"), before)
+            self.assertIn("Completed operations:", res.stdout)
+            self.assertIn("Manual Gaze setup required", res.stdout)
+
+    def test_outdated_gaze_below_0_7_0_is_upgraded_before_integration(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = make_mock_root(Path(td), with_gaze=True)
+            gaze_bin = Path(env["FACELOCK_MOCK_GAZE_BIN"])
+            gaze_bin.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "$1" == "--version" ]]; then echo "gaze 0.6.9"; exit 0; fi\n'
+                'if [[ "$1" == "list-faces" ]]; then echo "default"; exit 0; fi\n',
+                encoding="utf-8",
+            )
+            gaze_bin.chmod(0o755)
+            log = Path(td) / "mock_log.txt"
+            env["FACELOCK_MOCK_LOG"] = str(log)
+            env["FACELOCK_MOCK_GAZE_INSTALL_VERSION"] = "0.7.0"
+            self._install_gaze_installer_mock(env)
+            root = Path(env["FACELOCK_ROOT"])
+            pam_file = root / "etc/pam.d/greetd"
+            before = pam_file.read_text(encoding="utf-8")
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Gaze is missing or below 0.7.0 (found=0.6.9)", res.stdout)
+            lines = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines[0], "gaze-installer --yes --no-pam")
+            self.assertIn("gaze-installer: pam_gaze_present_before_install=false", lines)
+            self.assertIn("gaze-installer: done", lines)
+            self.assertIn("Installed/upgraded Gaze via official installer", res.stdout)
+            self.assertIn("Verified Gaze 0.7.0", res.stdout)
+            self.assertNotEqual(pam_file.read_text(encoding="utf-8"), before)
+            self.assertIn("pam_gaze.so", pam_file.read_text(encoding="utf-8"))
+
+    def test_gaze_version_verification_failure_stops_before_integration(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = make_mock_root(Path(td), with_gaze=False)
+            env["FACELOCK_MOCK_LOG"] = str(Path(td) / "mock_log.txt")
+            env["FACELOCK_MOCK_GAZE_INSTALL_VERSION"] = "0.6.9"
+            self._install_gaze_installer_mock(env)
+            root = Path(env["FACELOCK_ROOT"])
+            pam_file = root / "etc/pam.d/greetd"
+            before = pam_file.read_text(encoding="utf-8")
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Gaze >= 0.7.0 verification failed", res.stderr)
+            self.assertEqual(pam_file.read_text(encoding="utf-8"), before)
+
+    def test_dry_run_and_check_do_not_install_gaze_or_modify_host(self):
+        for flag in ("--dry-run", "--check"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as td:
+                env = make_mock_root(Path(td), with_gaze=False)
+                log = Path(td) / "mock_log.txt"
+                env["FACELOCK_MOCK_LOG"] = str(log)
+                self._install_gaze_installer_mock(env)
+                root = Path(env["FACELOCK_ROOT"])
+                pam_file = root / "etc/pam.d/greetd"
+                cfg_file = root / "etc/gaze/config.toml"
+                cfg_before = cfg_file.read_bytes()
+                host_snapshot = {p.name: p.read_bytes() for p in Path("/etc/pam.d").iterdir() if p.is_file()}
+                host_gaze_cfg = Path("/etc/gaze/config.toml")
+                host_gaze_before = host_gaze_cfg.read_bytes() if host_gaze_cfg.is_file() else None
+
+                res = subprocess.run([str(PROJECT_DIR / "install.sh"), flag], env=env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("Would install Gaze >= 0.7.0", res.stdout)
+                self.assertFalse(log.exists())
+                self.assertFalse((root / "usr/lib/security/pam_gaze.so").exists())
+                self.assertFalse((root / "var/lib/facelock/manifest.json").exists())
+                self.assertEqual(
+                    host_gaze_cfg.read_bytes() if host_gaze_cfg.is_file() else None,
+                    host_gaze_before,
+                )
+                self.assertEqual(pam_file.read_text(encoding="utf-8"), "#%PAM-1.0\n\n"
+                                 "auth       required     pam_securetty.so\n"
+                                 "auth       requisite    pam_nologin.so\n"
+                                 "auth       sufficient   pam_fprintd.so max-tries=1 timeout=10\n"
+                                 "auth       include      system-local-login\n"
+                                 "account    include      system-local-login\n"
+                                 "session    include      system-local-login\n")
+                self.assertEqual(cfg_file.read_bytes(), cfg_before)
+                self.assertEqual({p.name: p.read_bytes() for p in Path("/etc/pam.d").iterdir() if p.is_file()}, host_snapshot)
+
+    def test_existing_gaze_config_never_overwritten_and_manual_setup_reported(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = make_mock_root(Path(td), with_gaze=False)
+            env["FACELOCK_MOCK_LOG"] = str(Path(td) / "mock_log.txt")
+            env["FACELOCK_MOCK_GAZE_FACES"] = ""
+            self._install_gaze_installer_mock(env)
+            root = Path(env["FACELOCK_ROOT"])
+            cfg = root / "etc/gaze/config.toml"
+            custom_cfg = '[cameras]\nir = "/dev/video3"\n[liveness]\nenabled = true\n# operator custom\n'
+            cfg.write_text(custom_cfg, encoding="utf-8")
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(cfg.read_text(encoding="utf-8"), custom_cfg)
+            self.assertIn("pam_gaze.so", (root / "etc/pam.d/greetd").read_text(encoding="utf-8"))
+            self.assertIn("Manual Gaze setup required", res.stdout)
+            self.assertIn("Enroll your face", res.stdout)
+
+    def test_gaze_installer_clobbering_existing_config_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = make_mock_root(Path(td), with_gaze=False)
+            env["FACELOCK_MOCK_LOG"] = str(Path(td) / "mock_log.txt")
+            env["FACELOCK_MOCK_GAZE_CLOBBER_CONFIG"] = "1"
+            self._install_gaze_installer_mock(env)
+            root = Path(env["FACELOCK_ROOT"])
+            cfg = root / "etc/gaze/config.toml"
+            custom_cfg = '[cameras]\nir = "/dev/video3"\n[liveness]\nenabled = false\n# operator custom\n'
+            cfg.write_text(custom_cfg, encoding="utf-8")
+            pam_file = root / "etc/pam.d/greetd"
+            before = pam_file.read_text(encoding="utf-8")
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Existing Gaze configuration", res.stderr)
+            self.assertIn("changed during Gaze installation", res.stderr)
+            self.assertEqual(pam_file.read_text(encoding="utf-8"), before)
+
+    def test_manual_liveness_setup_reported_without_modifying_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = make_mock_root(Path(td), with_gaze=False)
+            env["FACELOCK_MOCK_LOG"] = str(Path(td) / "mock_log.txt")
+            env["FACELOCK_MOCK_GAZE_LIVENESS"] = "false"
+            self._install_gaze_installer_mock(env)
+            root = Path(env["FACELOCK_ROOT"])
+            cfg = root / "etc/gaze/config.toml"
+            cfg.write_text('[cameras]\nir = "/dev/video2"\n[liveness]\nenabled = false\n', encoding="utf-8")
+            before = cfg.read_text(encoding="utf-8")
+            pam_file = root / "etc/pam.d/greetd"
+            pam_before = pam_file.read_text(encoding="utf-8")
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Gaze liveness check failed", res.stderr)
+            self.assertIn("Enable liveness", res.stdout)
+            self.assertEqual(cfg.read_text(encoding="utf-8"), before)
+            self.assertEqual(pam_file.read_text(encoding="utf-8"), pam_before)
+
+    def test_existing_compatible_gaze_is_not_downgraded_or_reinstalled(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = make_mock_root(Path(td), with_gaze=True)
+            gaze_bin = Path(env["FACELOCK_MOCK_GAZE_BIN"])
+            gaze_bin.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "$1" == "--version" ]]; then echo "gaze 0.9.0"; exit 0; fi\n'
+                'if [[ "$1" == "list-faces" ]]; then echo "default"; exit 0; fi\n',
+                encoding="utf-8",
+            )
+            gaze_bin.chmod(0o755)
+            log = Path(td) / "mock_log.txt"
+            env["FACELOCK_MOCK_LOG"] = str(log)
+            env["FACELOCK_MOCK_GAZE_INSTALL_VERSION"] = "0.7.0"
+            self._install_gaze_installer_mock(env)
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(log.exists())
+            self.assertIn("Detected existing compatible Gaze 0.9.0", res.stdout)
+            self.assertIn("pam_gaze.so", (Path(env["FACELOCK_ROOT"]) / "etc/pam.d/greetd").read_text(encoding="utf-8"))
+
+    def test_gaze_config_creation_during_install_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = make_mock_root(Path(td), with_gaze=False)
+            env["FACELOCK_MOCK_LOG"] = str(Path(td) / "mock_log.txt")
+            self._install_gaze_installer_mock(env)
+            root = Path(env["FACELOCK_ROOT"])
+            cfg = root / "etc/gaze/config.toml"
+            cfg.unlink()  # no Gaze configuration existed before installation
+            pam_file = root / "etc/pam.d/greetd"
+            before = pam_file.read_text(encoding="utf-8")
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Gaze configuration", res.stderr)
+            self.assertIn("was created during Gaze installation", res.stderr)
+            self.assertEqual(pam_file.read_text(encoding="utf-8"), before)
+
+    def test_gaze_config_deletion_during_install_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = make_mock_root(Path(td), with_gaze=False)
+            env["FACELOCK_MOCK_LOG"] = str(Path(td) / "mock_log.txt")
+            env["FACELOCK_MOCK_GAZE_DELETE_CONFIG"] = "1"
+            self._install_gaze_installer_mock(env)
+            root = Path(env["FACELOCK_ROOT"])
+            cfg = root / "etc/gaze/config.toml"
+            original = cfg.read_bytes()
+            pam_file = root / "etc/pam.d/greetd"
+            before = pam_file.read_text(encoding="utf-8")
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("was deleted during Gaze installation", res.stderr)
+            self.assertFalse(cfg.exists())
+            self.assertEqual(pam_file.read_text(encoding="utf-8"), before)
+            self.assertNotEqual(original, b"")
+
+    def test_gaze_config_replacement_with_identical_bytes_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = make_mock_root(Path(td), with_gaze=False)
+            env["FACELOCK_MOCK_LOG"] = str(Path(td) / "mock_log.txt")
+            env["FACELOCK_MOCK_GAZE_REPLACE_CONFIG"] = "1"
+            self._install_gaze_installer_mock(env)
+            root = Path(env["FACELOCK_ROOT"])
+            cfg = root / "etc/gaze/config.toml"
+            cfg.write_text('[cameras]\nir = "/dev/video2"\n[liveness]\nenabled = true\n', encoding="utf-8")
+            original_bytes = cfg.read_bytes()
+            pam_file = root / "etc/pam.d/greetd"
+            before = pam_file.read_text(encoding="utf-8")
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("was replaced during Gaze installation", res.stderr)
+            self.assertTrue(cfg.is_symlink())  # bytes identical, file type changed
+            self.assertEqual(cfg.read_bytes(), original_bytes)
+            self.assertEqual(pam_file.read_text(encoding="utf-8"), before)
+
+    def test_gaze_config_symlink_preserved_and_target_swap_detected(self):
+        with tempfile.TemporaryDirectory() as td:
+            # A symlinked config with identical bytes must be preserved verbatim.
+            env = make_mock_root(Path(td), with_gaze=False)
+            env["FACELOCK_MOCK_LOG"] = str(Path(td) / "mock_log.txt")
+            self._install_gaze_installer_mock(env)
+            root = Path(env["FACELOCK_ROOT"])
+            cfg = root / "etc/gaze/config.toml"
+            real_cfg = root / "etc/gaze/real-config.toml"
+            content = '[cameras]\nir = "/dev/video3"\n[liveness]\nenabled = true\n# custom\n'
+            real_cfg.write_text(content, encoding="utf-8")
+            cfg.unlink()
+            cfg.symlink_to(real_cfg)
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(cfg.is_symlink())
+            self.assertEqual(cfg.read_bytes(), content.encode("utf-8"))
+            self.assertEqual((root / "etc/pam.d/greetd").read_text(encoding="utf-8").count("pam_gaze.so"), 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            # Swapping the symlink target to another file with identical bytes fails.
+            env = make_mock_root(Path(td), with_gaze=False)
+            env["FACELOCK_MOCK_LOG"] = str(Path(td) / "mock_log.txt")
+            self._install_gaze_installer_mock(env)
+            root = Path(env["FACELOCK_ROOT"])
+            cfg = root / "etc/gaze/config.toml"
+            first = root / "etc/gaze/first.toml"
+            second = root / "etc/gaze/second.toml"
+            content = '[cameras]\nir = "/dev/video2"\n[liveness]\nenabled = true\n'
+            first.write_text(content, encoding="utf-8")
+            second.write_text(content, encoding="utf-8")
+            cfg.unlink()
+            cfg.symlink_to(first)
+            pam_file = root / "etc/pam.d/greetd"
+            before = pam_file.read_text(encoding="utf-8")
+
+            swap = Path(td) / "swap_target"
+            swap.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "\"${FACELOCK_MOCK_GAZE_INSTALLER_ORIG}\" \"$@\"\n"
+                "ln -sfn \"${FACELOCK_ROOT}/etc/gaze/second.toml\" \"${FACELOCK_ROOT}/etc/gaze/config.toml\"\n",
+                encoding="utf-8",
+            )
+            swap.chmod(0o755)
+            env["FACELOCK_MOCK_GAZE_INSTALLER_ORIG"] = env["FACELOCK_MOCK_GAZE_INSTALLER"]
+            env["FACELOCK_MOCK_GAZE_INSTALLER"] = str(swap)
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("was replaced during Gaze installation", res.stderr)
+            self.assertEqual(cfg.readlink(), second)
+            self.assertEqual(pam_file.read_text(encoding="utf-8"), before)
+
+    def test_outdated_gaze_upgrade_without_version_bump_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = make_mock_root(Path(td), with_gaze=True)
+            gaze_bin = Path(env["FACELOCK_MOCK_GAZE_BIN"])
+            gaze_bin.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "$1" == "--version" ]]; then echo "gaze 0.6.9"; exit 0; fi\n'
+                'if [[ "$1" == "list-faces" ]]; then echo "default"; exit 0; fi\n',
+                encoding="utf-8",
+            )
+            gaze_bin.chmod(0o755)
+            env["FACELOCK_MOCK_LOG"] = str(Path(td) / "mock_log.txt")
+            env["FACELOCK_MOCK_GAZE_INSTALL_VERSION"] = "0.6.9"  # upgrade did not reach 0.7.0
+            self._install_gaze_installer_mock(env)
+            pam_file = Path(env["FACELOCK_ROOT"]) / "etc/pam.d/greetd"
+            before = pam_file.read_text(encoding="utf-8")
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Gaze >= 0.7.0 verification failed (found=0.6.9)", res.stderr)
+            self.assertEqual(pam_file.read_text(encoding="utf-8"), before)
+
+    def test_rollback_after_integration_failure_preserves_gaze_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = TestGdmArchitecture()._gdm_env(td, os_id="cachyos", os_like="arch")
+            root = Path(env["FACELOCK_ROOT"])
+            Path(env["FACELOCK_MOCK_GAZE_BIN"]).unlink()
+            (root / "usr/lib/security/pam_gaze.so").unlink()
+            env["FACELOCK_MOCK_LOG"] = str(Path(td) / "mock_log.txt")
+            self._install_gaze_installer_mock(env)
+            cfg = root / "etc/gaze/config.toml"
+            custom_cfg = '[cameras]\nir = "/dev/video3"\n[liveness]\nenabled = true\n# operator custom\n'
+            cfg.write_text(custom_cfg, encoding="utf-8")
+            cfg_bytes = cfg.read_bytes()
+            gdm_pw = root / "etc/pam.d/gdm-password"
+            pw_before = gdm_pw.read_bytes()
+
+            fail_dconf = Path(td) / "fail_dconf"
+            fail_dconf.write_text("#!/usr/bin/env bash\necho 'dconf db error' >&2\nexit 1\n", encoding="utf-8")
+            fail_dconf.chmod(0o755)
+            env["FACELOCK_MOCK_DCONF"] = str(fail_dconf)
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("dconf_update_failed", res.stderr)
+            # FaceLock-managed GDM files are rolled back...
+            self.assertFalse((root / "etc/pam.d/gdm-face").exists())
+            self.assertFalse((root / "etc/dconf/db/gdm.d/99-gaze").exists())
+            self.assertEqual(gdm_pw.read_bytes(), pw_before)
+            # ...while Gaze's config, module, and binary remain untouched.
+            self.assertEqual(cfg.read_bytes(), cfg_bytes)
+            self.assertTrue((root / "usr/lib/security/pam_gaze.so").is_file())
+            self.assertTrue(Path(env["FACELOCK_MOCK_GAZE_BIN"]).is_file())
+
+
+class TestGazeInstallerWrapper(unittest.TestCase):
+    """Exercise scripts/install-gaze.sh execution requirements without network
+    access or live system changes, using a local file:// installer stand-in.
+    """
+
+    @staticmethod
+    def _installer_mock(path: Path, fail_code: int = 0) -> Path:
+        path.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "official-installer %s\\n" "$*" >>"${FAKE_GAZE_LOG}"\n'
+            'printf "official-installer-uid %s\\n" "$(id -u)" >>"${FAKE_GAZE_LOG}"\n'
+            "for k in HOME USER LOGNAME SUDO_USER XDG_RUNTIME_DIR DISPLAY "
+            "DBUS_SESSION_BUS_ADDRESS XDG_CURRENT_DESKTOP TERM SUDO_ASKPASS "
+            "FACELOCK_GAZE_INSTALLER_URL; do\n"
+            '    printf "official-installer-env %s=%s\\n" "$k" "${!k:-<unset>}" >>"${FAKE_GAZE_LOG}"\n'
+            "done\n"
+            + (f"exit {fail_code}\n" if fail_code else ""),
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+        return path
+
+    @staticmethod
+    def _piped_installer_mock(path: Path, fail_code: int = 0) -> Path:
+        """POSIX sh stand-in for the official installer, used when the
+        installer is piped into `sh -s` rather than executed directly.
+        """
+        body = (
+            "#!/bin/sh\n"
+            'printf "official-installer %s\\n" "$*" >>"${FAKE_GAZE_LOG}"\n'
+            'printf "official-installer-uid %s\\n" "$(id -u)" >>"${FAKE_GAZE_LOG}"\n'
+            "for k in HOME USER LOGNAME SUDO_USER XDG_RUNTIME_DIR DISPLAY "
+            "DBUS_SESSION_BUS_ADDRESS XDG_CURRENT_DESKTOP TERM SUDO_ASKPASS "
+            "FACELOCK_GAZE_INSTALLER_URL; do\n"
+            '    if value="$(printenv "$k")"; then\n'
+            '        printf "official-installer-env %s=%s\\n" "$k" "$value" >>"${FAKE_GAZE_LOG}"\n'
+            "    else\n"
+            '        printf "official-installer-env %s=<unset>\\n" "$k" >>"${FAKE_GAZE_LOG}"\n'
+            "    fi\n"
+            "done\n"
+            + (f"exit {fail_code}\n" if fail_code else "")
+        )
+        path.write_text(body, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    @classmethod
+    def _wrapper_env(
+        cls,
+        td: Path,
+        os_family: str = "arch",
+        sudo_user: Optional[str] = None,
+        installer_script: Optional[Path] = None,
+        installer_url: Optional[str] = None,
+    ) -> dict[str, str]:
+        td.chmod(0o777)  # allow uid-dropped fake sudo child to write logs
+        bindir = td / "bin"
+        bindir.mkdir(exist_ok=True)
+        bindir.chmod(0o755)
+        installer = installer_script or cls._installer_mock(td / "official_installer_mock")
+
+        fake_sudo = bindir / "sudo"
+        fake_sudo.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "sudo %s\\n" "$*" >>"${FAKE_SUDO_LOG}"\n'
+            "while [[ $# -gt 0 && $1 == -* ]]; do\n"
+            '    case "$1" in\n'
+            '        -l) [[ "${FAKE_SUDO_NO_ACCESS:-0}" == "1" ]] && exit 1; exit 0 ;;\n'
+            '        -u) shift 2 ;;\n'
+            '        *) shift ;;\n'
+            "    esac\n"
+            "done\n"
+            '[[ "${1:-}" == "--" ]] && shift\n'
+            'if [[ -n "${FAKE_SUDO_DROP_UID:-}" ]]; then\n'
+            '    exec setpriv --reuid="$FAKE_SUDO_DROP_UID" --regid="$FAKE_SUDO_DROP_UID" --clear-groups "$@"\n'
+            "fi\n"
+            'exec "$@"\n',
+            encoding="utf-8",
+        )
+        fake_sudo.chmod(0o755)
+
+        fake_curl = bindir / "curl"
+        fake_curl.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "curl %s\\n" "$*" >>"${FAKE_CURL_LOG}"\n'
+            'if [[ -n "${FAKE_CURL_FAIL:-}" ]]; then exit 22; fi\n'
+            'if [[ "${FAKE_CURL_NO_NETWORK:-0}" == "1" ]]; then\n'
+            '    cat "${FAKE_CURL_SCRIPT}"\n'
+            '    exit 0\n'
+            "fi\n"
+            'exec /usr/bin/curl "$@"\n',
+            encoding="utf-8",
+        )
+        fake_curl.chmod(0o755)
+
+        env = os.environ.copy()
+        env.pop("SUDO_USER", None)
+        env.update(
+            {
+                "PATH": f"{bindir}:{env.get('PATH', '')}",
+                "HOME": str(td),
+                "TMPDIR": str(td),
+                "TERM": "xterm-256color",
+                "XDG_RUNTIME_DIR": str(td / "runtime"),
+                "DISPLAY": ":7",
+                "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+                "XDG_CURRENT_DESKTOP": "GNOME",
+                "SUDO_ASKPASS": "/usr/bin/false",
+                "FACELOCK_MOCK_OS_FAMILY": os_family,
+                "FACELOCK_GAZE_INSTALLER_URL": installer_url or installer.as_uri(),
+                "FAKE_GAZE_LOG": str(td / "gaze.log"),
+                "FAKE_SUDO_LOG": str(td / "sudo.log"),
+                "FAKE_CURL_LOG": str(td / "curl.log"),
+            }
+        )
+        if sudo_user:
+            env["SUDO_USER"] = sudo_user
+        return env
+
+    @staticmethod
+    def _run_as_root(cmd: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        # --map-subids maps host uid 1000 to 0 and subuid 100000 to 100000 inside
+        # the userns, so fake sudo can genuinely drop to a non-root uid.
+        prefix = ["unshare", "-Ur", "--map-subids", "--"] if shutil.which("setpriv") else ["unshare", "-Ur", "--"]
+        return subprocess.run(prefix + cmd, env=env, capture_output=True, text=True)
+
+    def test_pipeline_uses_safe_argv_and_never_interpolates_url(self):
+        wrapper = (PROJECT_DIR / "scripts/install-gaze.sh").read_text(encoding="utf-8")
+        self.assertIn("INSTALLER_CMD='set -o pipefail; curl -fsSL -- \"$1\" | sh -s -- --yes --no-pam'", wrapper)
+        self.assertNotIn("curl -fsSL '${GAZE_INSTALLER_URL}'", wrapper)
+        self.assertIn('bash -c "$INSTALLER_CMD" _ "$GAZE_INSTALLER_URL"', wrapper)
+        # --no-pam must never be weakened, and the wrapper must not edit PAM itself.
+        self.assertIn('exec "$MOCK_INSTALLER" --yes --no-pam', wrapper)
+        self.assertNotIn("/etc/pam.d", wrapper)
+        for command in ("pam-auth-update", "authselect", "pam-config"):
+            self.assertNotIn(command, wrapper)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            payload = f"file:///tmp/x'; touch '{td_path}/PWNED' # $(id)"
+            env = self._wrapper_env(td_path, installer_url=payload)
+            piped = self._piped_installer_mock(td_path / "piped_installer_mock")
+            env["FAKE_CURL_SCRIPT"] = str(piped)
+            env["FAKE_CURL_NO_NETWORK"] = "1"
+            res = subprocess.run([str(PROJECT_DIR / "scripts/install-gaze.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse((td_path / "PWNED").exists())
+            self.assertEqual((td_path / "curl.log").read_text(encoding="utf-8").splitlines(), [f"curl -fsSL -- {payload}"])
+            self.assertIn("official-installer --yes --no-pam", (td_path / "gaze.log").read_text(encoding="utf-8"))
+
+    @unittest.skipIf(os.geteuid() == 0, "normal-user test must run as non-root")
+    def test_normal_user_executes_official_installer_directly(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._wrapper_env(Path(td), os_family="arch")
+            res = subprocess.run([str(PROJECT_DIR / "scripts/install-gaze.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse((Path(td) / "sudo.log").exists())
+            lines = (Path(td) / "gaze.log").read_text(encoding="utf-8").splitlines()
+            self.assertIn("official-installer --yes --no-pam", lines)
+            self.assertIn(f"official-installer-uid {os.geteuid()}", lines)
+            self.assertIn(f"official-installer-env HOME={td}", lines)
+            self.assertIn(f"official-installer-env USER={os.environ.get('USER', '')}", lines)
+            self.assertIn(f"official-installer-env DISPLAY=:7", lines)
+            self.assertIn(f"official-installer-env XDG_CURRENT_DESKTOP=GNOME", lines)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("setpriv"), "unshare/setpriv not available")
+    def test_arch_sudo_invoked_executes_official_installer_as_non_root_with_valid_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._wrapper_env(Path(td), os_family="arch", sudo_user="shan")
+            env["FAKE_SUDO_DROP_UID"] = "100000"
+            res = self._run_as_root([str(PROJECT_DIR / "scripts/install-gaze.sh")], env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            sudo_lines = (Path(td) / "sudo.log").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(sudo_lines[0], "sudo -l -U shan")
+            self.assertTrue(any(line.startswith("sudo -u shan -- env -u SUDO_USER") for line in sudo_lines))
+            lines = (Path(td) / "gaze.log").read_text(encoding="utf-8").splitlines()
+            self.assertIn("official-installer --yes --no-pam", lines)
+            self.assertIn("official-installer-uid 100000", lines)  # non-root
+            self.assertIn("official-installer-env HOME=/home/shan", lines)
+            self.assertIn("official-installer-env USER=shan", lines)
+            self.assertIn("official-installer-env LOGNAME=shan", lines)
+            self.assertIn("official-installer-env SUDO_USER=<unset>", lines)
+            for expected in (
+                f"official-installer-env DISPLAY=:7",
+                f"official-installer-env XDG_RUNTIME_DIR={td}/runtime",
+                "official-installer-env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+                "official-installer-env XDG_CURRENT_DESKTOP=GNOME",
+                "official-installer-env TERM=xterm-256color",
+                "official-installer-env SUDO_ASKPASS=/usr/bin/false",
+                f"official-installer-env FACELOCK_GAZE_INSTALLER_URL={env['FACELOCK_GAZE_INSTALLER_URL']}",
+            ):
+                self.assertIn(expected, lines)
+
+    @unittest.skipUnless(shutil.which("unshare") and shutil.which("setpriv"), "unshare/setpriv not available")
+    def test_non_arch_sudo_invoked_also_runs_as_invoking_user(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._wrapper_env(Path(td), os_family="debian", sudo_user="shan")
+            env["FAKE_SUDO_DROP_UID"] = "100000"
+            res = self._run_as_root([str(PROJECT_DIR / "scripts/install-gaze.sh")], env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            sudo_lines = (Path(td) / "sudo.log").read_text(encoding="utf-8").splitlines()
+            self.assertIn("sudo -l -U shan", sudo_lines)
+            self.assertTrue(any(line.startswith("sudo -u shan -- env -u SUDO_USER") for line in sudo_lines))
+            lines = (Path(td) / "gaze.log").read_text(encoding="utf-8").splitlines()
+            self.assertIn("official-installer --yes --no-pam", lines)
+            self.assertIn("official-installer-uid 100000", lines)
+
+    @unittest.skipUnless(shutil.which("unshare"), "unshare not available")
+    def test_arch_direct_root_without_sudo_user_refuses_before_installer(self):
+        for sudo_user in (None, "root"):
+            with self.subTest(sudo_user=sudo_user), tempfile.TemporaryDirectory() as td:
+                env = self._wrapper_env(Path(td), os_family="arch", sudo_user=sudo_user)
+                res = self._run_as_root([str(PROJECT_DIR / "scripts/install-gaze.sh")], env)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("AUR helpers refuse to build as root", res.stderr)
+                self.assertFalse((Path(td) / "gaze.log").exists())
+                self.assertFalse((Path(td) / "sudo.log").exists())
+                self.assertFalse((Path(td) / "curl.log").exists())
+
+    @unittest.skipUnless(shutil.which("unshare"), "unshare not available")
+    def test_sudo_invoked_without_usable_sudo_access_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._wrapper_env(Path(td), os_family="arch", sudo_user="shan")
+            env["FAKE_SUDO_NO_ACCESS"] = "1"
+            res = self._run_as_root([str(PROJECT_DIR / "scripts/install-gaze.sh")], env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("no usable sudo access", res.stderr)
+            self.assertFalse((Path(td) / "gaze.log").exists())
+            self.assertFalse((Path(td) / "curl.log").exists())
+
+    @unittest.skipUnless(shutil.which("unshare"), "unshare not available")
+    def test_non_arch_direct_root_executes_official_installer_without_sudo(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._wrapper_env(Path(td), os_family="debian")
+            res = self._run_as_root([str(PROJECT_DIR / "scripts/install-gaze.sh")], env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse((Path(td) / "sudo.log").exists())
+            self.assertIn("official-installer --yes --no-pam", (Path(td) / "gaze.log").read_text(encoding="utf-8"))
+
+    def test_curl_failure_propagates_through_pipeline(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._wrapper_env(Path(td), installer_url=(Path(td) / "does-not-exist").as_uri())
+            res = subprocess.run([str(PROJECT_DIR / "scripts/install-gaze.sh")], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertFalse((Path(td) / "gaze.log").exists())
+
+    def test_installer_failure_through_pipeline_propagates(self):
+        with tempfile.TemporaryDirectory() as td:
+            failing = self._piped_installer_mock(Path(td) / "failing_piped_installer_mock", fail_code=7)
+            env = self._wrapper_env(Path(td), installer_url="https://example.invalid/install.sh")
+            env["FAKE_CURL_SCRIPT"] = str(failing)
+            env["FAKE_CURL_NO_NETWORK"] = "1"
+            res = subprocess.run([str(PROJECT_DIR / "scripts/install-gaze.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 7)
+            self.assertIn("official-installer --yes --no-pam", (Path(td) / "gaze.log").read_text(encoding="utf-8"))
+
+    def test_official_installer_failure_propagates(self):
+        with tempfile.TemporaryDirectory() as td:
+            failing = self._installer_mock(Path(td) / "failing_installer_mock", fail_code=7)
+            env = self._wrapper_env(Path(td), installer_script=failing)
+            res = subprocess.run([str(PROJECT_DIR / "scripts/install-gaze.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 7)
+            self.assertIn("official-installer --yes --no-pam", (Path(td) / "gaze.log").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

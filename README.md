@@ -9,6 +9,7 @@ FaceLock configures supported PAM/display-manager integration points so Gaze can
 - **Gaze-based integration** — uses `pam_gaze.so` / Gaze tooling; FaceLock does not ship its own face-recognition engine or face database.
 - **Target-hardware focus** — developed and validated on the Dynabook Portégé X40-J with its integrated Chicony IR camera (`04f2:b6f0`).
 - **Fallback-preserving** — keeps password fallback intact and does not remove existing fingerprint authentication.
+- **Automatic Gaze installation** — installs a compatible Gaze release (`>= 0.7.0`) via Gundu Labs' official installer (`--yes --no-pam`) before any FaceLock integration step; never downgrades Gaze or overwrites existing Gaze configuration.
 - **Safety checks** — verifies supported OS/hardware, Gaze version, PAM module presence, and Gaze liveness configuration before making changes.
 - **Backup and rollback** — backs up managed PAM files and rolls back FaceLock changes if installation fails.
 - **Dry-run mode** — previews detection and planned changes without modifying system files.
@@ -46,12 +47,13 @@ Notes:
 
 ## Requirements
 
-- **Gaze `>= 0.7.0`** installed from a trusted source (provides `gaze`, `gazed`, and `pam_gaze.so`).
 - `python3` and `bash`.
-- Root access for installation/uninstallation (system PAM changes).
+- Root access for installation/uninstallation (Gaze and system PAM changes). On Arch/CachyOS, run `sudo ./install.sh` from a normal user account: the official Gaze installer uses an AUR helper, which refuses to build as root.
 - Optional helper tools: `pamtester` and `v4l-utils` (`v4l2-ctl`).
 
-FaceLock does **not** install Gaze automatically.
+**The installer installs Gaze automatically.** If Gaze is missing or older than `0.7.0`, `./install.sh` installs/upgrades it first using Gundu Labs' official supported method (`curl -fsSL https://gaze.gundulabs.com/install.sh | sh -s -- --yes --no-pam`). `--no-pam` leaves existing PAM stacks untouched, preserving greetd, password, fingerprint, and `sudo` authentication. An existing compatible Gaze `>= 0.7.0` is left in place (never downgraded), and FaceLock never edits `/etc/gaze/config.toml` or enrolls a face. If Gaze installation or version verification fails, the installer stops immediately before any FaceLock integration.
+
+`--dry-run` and `--check` are non-mutating: they never install Gaze or modify the host.
 
 ## Clone and installation
 
@@ -62,7 +64,7 @@ git clone https://github.com/shanthaprasanth/FaceLock-for-Dynabook.git
 cd FaceLock-for-Dynabook
 ```
 
-Review the planned changes first:
+Review the planned changes first (non-mutating):
 
 ```bash
 ./install.sh --dry-run
@@ -74,12 +76,31 @@ If the report looks correct, install:
 sudo ./install.sh
 ```
 
-Before installing:
+The installer automatically handles Gaze >= 0.7.0 installation/verification before FaceLock integration, then reports any manual Gaze setup still needed in its final report.
 
-- Install and configure a compatible Gaze release (`>= 0.7.0`) yourself.
-- Make sure Gaze liveness is enabled (`[liveness] enabled = true` in `/etc/gaze/config.toml`).
-- Enroll a face with Gaze (for example: `sudo gaze setup` or `gaze add-face`).
-- Review the dry-run output carefully, especially the detected PAM target.
+### Manual Gaze setup (liveness and face enrollment)
+
+FaceLock does **not** change Gaze settings or enroll faces. After the installer reports what is missing, complete these steps as your desktop user (with the `gazed` daemon running):
+
+1. **Enable liveness** if the installer reports `[liveness] enabled` is missing or `false`:
+
+   ```bash
+   gaze config set liveness.enabled true
+   ```
+
+   Gaze prompts for elevation itself and acts on your desktop account. This updates `/etc/gaze/config.toml` (`[liveness] enabled = true`); you can also edit that file directly. FaceLock only reads this setting and refuses integration when it is not `true`.
+
+2. **Enroll your face** (creates a login credential for your desktop user; Gaze prompts for elevation itself):
+
+   ```bash
+   gaze add-face default
+   gaze test
+   gaze list-faces
+   ```
+
+   You can also run `gaze setup` for Gaze's guided camera/enrollment/desktop check. Use `gaze doctor` to diagnose camera, liveness, daemon, or PAM issues. If the daemon is not running: `sudo systemctl enable --now gazed`.
+
+3. **Optional GNOME Keyring unlock**: see `gaze keyring` in the [Gaze CLI guide](https://gaze.gundulabs.com/main/guide/cli.html) after liveness and enrollment are working.
 
 Useful installer options:
 
@@ -141,7 +162,7 @@ python3 tests/run_tests.py
 - **Liveness is required** — FaceLock refuses installation when Gaze liveness is disabled or cannot be verified.
 - **Fallbacks matter** — password fallback is required; fingerprint fallback is preserved when present. FaceLock is designed to avoid locking you out of password login.
 - **GDM is separate from greetd** — GDM support is implemented as a dedicated `gdm-face` flow and is not yet live-validated on real GDM sessions.
-- **No automatic keyring unlock guarantee** — face login may not unlock GNOME Keyring/KWallet automatically. If you need that behavior, follow Gaze's documented keyring enrollment flow (for example `sudo gaze keyring` / `sudo gaze keyring --kwallet`) and validate it on your system.
+- **No automatic keyring unlock guarantee** — face login may not unlock GNOME Keyring/KWallet automatically. If you need that behavior, follow Gaze's documented keyring enrollment flow (`gaze keyring` / `gaze keyring --kwallet`, no `sudo` needed for your own account; `sudo gaze keyring --user alice` for another account) and validate it on your system.
 - **No sudo PAM changes** — FaceLock intentionally does not modify `sudo`.
 - **Threat model** — protect the system with full-disk encryption and normal Linux account security. Face authentication is a convenience/login integration, not a substitute for disk encryption or physical security.
 
