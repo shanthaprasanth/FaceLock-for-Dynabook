@@ -33,7 +33,7 @@ if [[ ! -f "$MANIFEST_FILE" ]]; then
     exit 0
 fi
 
-python3 - "$MANIFEST_FILE" "${SCRIPT_DIR}/../facelock/pam_manager.py" "$DRY_RUN" "$FORCE" "$ROLLBACK" <<'PY'
+python3 - "$MANIFEST_FILE" "${SCRIPT_DIR}/../facelock/pam_manager.py" "${SCRIPT_DIR}/../integrations/gdm" "$DRY_RUN" "$FORCE" "$ROLLBACK" <<'PY'
 import hashlib
 import json
 import os
@@ -45,9 +45,23 @@ from pathlib import Path
 
 manifest_path = Path(sys.argv[1])
 pam_mgr = Path(sys.argv[2])
-dry_run = sys.argv[3] == "true"
-force = sys.argv[4] == "true"
-rollback = sys.argv[5] == "true"
+gdm_dir = Path(sys.argv[3])
+dry_run = sys.argv[4] == "true"
+force = sys.argv[5] == "true"
+rollback = sys.argv[6] == "true"
+
+
+def strip_managed_block(orig: Path, service: str, dry_run: bool) -> None:
+    """Strip only FaceLock's managed block, using the GDM-specific stripper when needed."""
+    if service == "gdm" and orig.name == "gdm-face":
+        cmd = [sys.executable, str(gdm_dir / "gdm_pam.py"), "strip", str(orig)]
+    elif service == "gdm" and orig.name == "99-gaze":
+        cmd = [sys.executable, str(gdm_dir / "gnome_extension.py"), "strip", str(orig)]
+    else:
+        cmd = [sys.executable, str(pam_mgr), "remove", str(orig)]
+    if dry_run:
+        cmd.append("--dry-run")
+    subprocess.run(cmd, check=True)
 
 
 def atomic_restore_with_metadata(bak: Path, orig: Path) -> None:
@@ -81,24 +95,36 @@ for entry in files:
     action = entry.get("action", "modified")
     managed_sha = entry.get("managed_sha256", "")
 
+    service = entry.get("service", "unknown")
+
+    if orig.is_symlink() and not force:
+        print(
+            f"[WARN] {orig} is a symlink; refusing to overwrite/remove it without --force."
+        )
+        remaining.append(entry)
+        continue
+
     if not orig.exists():
         print(f"[WARN] Original file no longer exists: {orig}")
         continue
 
-    current_sha = hashlib.sha256(orig.read_bytes()).hexdigest()
+    current_sha = hashlib.sha256(orig.read_bytes()).hexdigest() if orig.is_file() and not orig.is_symlink() else ""
     modified_externally = bool(managed_sha and current_sha != managed_sha)
 
     if action == "created":
-        if orig.is_symlink() and not force:
-            print(
-                f"[WARN] {orig} is now a symlink; refusing to remove symlink without --force."
-            )
-            remaining.append(entry)
-        elif modified_externally and not force and not rollback:
-            print(
-                f"[WARN] {orig} was created by FaceLock but modified afterwards; "
-                "preserving file (use --force to remove)."
-            )
+        if modified_externally and not force and not rollback:
+            if service == "gdm" and orig.name in {"gdm-face", "99-gaze"}:
+                # Preserve external edits while removing the unsafe/unwanted FaceLock block.
+                print(
+                    f"[WARN] {orig} was created by FaceLock and edited afterwards; "
+                    "stripping only the FaceLock managed block (use --force to remove the file)."
+                )
+                strip_managed_block(orig, service, dry_run)
+            else:
+                print(
+                    f"[WARN] {orig} was created by FaceLock but modified afterwards; "
+                    "preserving file (use --force to remove)."
+                )
             remaining.append(entry)
         elif dry_run:
             print(f"[DRY-RUN] Would remove FaceLock-created file {orig}")
@@ -113,17 +139,11 @@ for entry in files:
             f"[WARN] {orig} was modified after FaceLock installation. "
             "Removing only the FaceLock managed block to preserve your changes."
         )
-        cmd = [sys.executable, str(pam_mgr), "remove", str(orig)]
-        if dry_run:
-            cmd.append("--dry-run")
-        subprocess.run(cmd, check=True)
+        strip_managed_block(orig, service, dry_run)
     else:
         if bak is None or not bak.exists():
             print(f"[WARN] Backup missing for {orig} ({bak}); removing managed block only.")
-            cmd = [sys.executable, str(pam_mgr), "remove", str(orig)]
-            if dry_run:
-                cmd.append("--dry-run")
-            subprocess.run(cmd, check=True)
+            strip_managed_block(orig, service, dry_run)
         elif dry_run:
             print(f"[DRY-RUN] Would restore {orig} from {bak}")
             remaining.append(entry)
@@ -132,6 +152,9 @@ for entry in files:
             print(f"[OK] Restored {orig} from {bak}")
 
 if not dry_run:
-    data["files"] = remaining
-    manifest_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    if remaining:
+        data["files"] = remaining
+        manifest_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    else:
+        manifest_path.unlink(missing_ok=True)
 PY

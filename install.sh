@@ -11,6 +11,7 @@ source "${PROJECT_DIR}/facelock/common.sh"
 DRY_RUN="false"
 CHECK_ONLY="false"
 INSTALL_DEPS="false"
+FORCE="false"
 DM_OVERRIDE=""
 
 usage() {
@@ -24,6 +25,8 @@ Options:
   --check               Run hardware, OS, Gaze, and DM compatibility report only
   --install-deps        Install missing helper packages (e.g. pamtester, v4l-utils)
   --dm <greetd|gdm|sddm> Override detected display manager
+  --force               GDM only: back up and replace an invalid unmanaged gdm-face
+                        (never overrides package ownership or symlink refusal)
   -h, --help            Show this help message
 EOF
 }
@@ -33,6 +36,7 @@ while [[ $# -gt 0 ]]; do
         --dry-run) DRY_RUN="true"; shift ;;
         --check) CHECK_ONLY="true"; shift ;;
         --install-deps) INSTALL_DEPS="true"; shift ;;
+        --force) FORCE="true"; shift ;;
         --dm)
             DM_OVERRIDE="${2:-}"
             case "$DM_OVERRIDE" in
@@ -312,6 +316,7 @@ if [[ ! -x "$ADAPTER" && ! -f "$ADAPTER" ]]; then
 fi
 
 ROLLBACK_ARMED="true"
+[[ "$FORCE" == "true" ]] && export FACELOCK_FORCE_GDM_OVERWRITE="true"
 if [[ "$DRY_RUN" == "true" ]]; then
     bash "$ADAPTER" --dry-run
     log_dry "Dry-run complete. No files were modified."

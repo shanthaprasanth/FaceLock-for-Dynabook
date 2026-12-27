@@ -17,7 +17,7 @@ pam_dir="$(root_path "/etc/pam.d")"
 gdm_face="${pam_dir}/gdm-face"
 
 # Package-ownership awareness (mockable via FACELOCK_MOCK_PACMAN_OWNER).
-if [[ -f "$gdm_face" ]]; then
+if [[ -f "$gdm_face" && ! -L "$gdm_face" ]]; then
     owner=""
     if [[ -n "${FACELOCK_MOCK_PACMAN_OWNER+x}" ]]; then
         owner="$FACELOCK_MOCK_PACMAN_OWNER"
@@ -41,11 +41,16 @@ if [[ -f "$gdm_face" ]]; then
     fi
 fi
 
-# Install or validate dedicated gdm-face PAM service.
+# Install or validate dedicated gdm-face PAM service (atomic + manifest-tracked).
 inst_args=(install --distro-family arch --pam-dir "$pam_dir")
 [[ "$DRY_RUN" == "true" ]] && inst_args+=(--dry-run)
 
-result="$(python3 "${GDM_DIR}/gdm_pam.py" "${inst_args[@]}")"
+[[ "${FACELOCK_FORCE_GDM_OVERWRITE:-false}" == "true" ]] && inst_args+=(--force)
+
+result="$(python3 "${GDM_DIR}/gdm_pam.py" "${inst_args[@]}")" || {
+    log_err "[gdm/arch] Failed to configure gdm-face: $result"
+    exit 1
+}
 status="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("status",""))' "$result")"
 
 case "$status" in
@@ -53,14 +58,10 @@ case "$status" in
         if [[ "$DRY_RUN" == "true" ]]; then
             log_dry "[gdm/arch] Would create dedicated $gdm_face"
         else
-            "${PROJECT_DIR}/scripts/backup.sh" --record-created --service gdm "$gdm_face"
             log_ok "[gdm/arch] Created dedicated $gdm_face"
         fi
         ;;
-    updated)
-        if [[ "$DRY_RUN" == "false" ]]; then
-            "${PROJECT_DIR}/scripts/backup.sh" --record-post-hash "$gdm_face"
-        fi
+    updated|updated_from_invalid)
         log_ok "[gdm/arch] Updated FaceLock-managed $gdm_face"
         ;;
     already_managed|already_configured_external)

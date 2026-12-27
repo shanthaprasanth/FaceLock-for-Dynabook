@@ -26,15 +26,17 @@ FaceLock checks for this target hardware and the expected camera. It is not a ge
 
 ## Supported distributions and display managers
 
+**GDM integration: Implemented — automated/mock-tested; live GDM login verification pending.**
+
 | Integration | Current status |
 |---|---|
 | CachyOS + greetd/Noctalia | Working reference configuration; tested on the target machine |
 | Arch Linux + greetd | Implemented; automated tests, real-machine validation pending |
-| GDM | Dedicated `gdm-face` architecture; mock-tested, real GDM validation pending |
-| Fedora GDM | Authselect-aware implementation; live validation pending |
-| Debian/Ubuntu GDM | PAM-aware implementation; live validation pending |
+| GDM (Arch/CachyOS) | Dedicated `gdm-face` architecture; automated-test verified / mock-tested, real GDM validation pending |
+| Fedora GDM | Authselect-aware `gdm-face` implementation; automated-test verified / mock-tested, live validation pending |
+| Debian/Ubuntu GDM | `pam-auth-update`-aware `gdm-face` implementation; automated-test verified / mock-tested, live validation pending |
+| openSUSE GDM | Fail-closed `pam-config`-aware `gdm-face` implementation; automated-test verified / mock-tested, live validation pending |
 | SDDM | Experimental and unverified |
-| openSUSE GDM | Unsupported / not implemented |
 
 Notes:
 
@@ -85,6 +87,7 @@ Useful installer options:
 ./install.sh --check            # compatibility report only
 sudo ./install.sh --install-deps # install helper packages (pamtester, v4l-utils)
 sudo ./install.sh --dm greetd    # override detected display manager (greetd|gdm|sddm)
+sudo ./install.sh --force        # GDM only: back up and replace an invalid unmanaged gdm-face
 ```
 
 ## How authentication integration works
@@ -99,6 +102,15 @@ FaceLock applies display-manager-specific integration logic rather than insertin
 - **SDDM**: uses the generic PAM integration path but remains **experimental and unverified**.
 
 FaceLock does not modify `/etc/pam.d/sudo`. Do not add face authentication to `sudo` or other privileged PAM stacks unless you have independently reviewed the security implications.
+
+### GDM integration details
+
+- **Architecture and distributions**: dedicated `/etc/pam.d/gdm-face` service only, managed under `integrations/gdm/` for Arch/CachyOS, Fedora, Debian/Ubuntu, and openSUSE Tumbleweed. Package managers (`pacman -Qo`, `dpkg -S`, `rpm -qf`), `authselect`, `pam-auth-update`, and `pam-config` are inspected, never bypassed. Unknown distributions fail closed.
+- **GDM PAM authentication flow**: `pam_env.so` → `auth requisite pam_faillock.so preauth` → `auth [success=1 default=ignore] pam_gaze.so` → `auth requisite pam_deny.so` → `auth required pam_faillock.so authsucc` → `auth required pam_permit.so`, followed by distro account/password/session stacks and optional keyring hooks. Rejected faces fail closed; no fail-open `pam_permit.so` or `pam_gaze_grosshack.so`.
+- **Password fallback behavior**: `/etc/pam.d/gdm-password` and `/etc/pam.d/gdm-fingerprint` stay distribution-owned and are hash-checked before and after installation. Password login remains available through the separate `gdm-password` service; fingerprint fallback is preserved when already configured.
+- **GNOME extension requirements**: `gaze-gnome-extension` providing `gaze@gundulabs.com` at `/usr/share/gnome-shell/extensions/gaze@gundulabs.com/` with `metadata.json` (`session-modes` including `gdm`), `extension.js`, and `/etc/dconf/db/gdm.d/99-gaze` setting `enable-face-authentication=true`. Gaze 0.7.0 upstream declares GNOME Shell 45–51; FaceLock checks the *installed* metadata against the running Shell. `dconf update` compiles the database but does **not** activate the extension — a reboot (or GDM restart) is required, and `disable-user-extensions` must be `false` in GDM's dconf profile.
+- **Install / uninstall**: `./install.sh --dry-run`, `sudo ./install.sh --dm gdm`, `sudo ./uninstall.sh --dry-run`, `sudo ./uninstall.sh` (plus `--force` only to remove externally edited managed files or replace an invalid unmanaged `gdm-face` with a backup). Automatic rollback, atomic writes, SHA-256 manifest, and symlink refusal apply.
+- **Known limitations**: no live GDM login, lock-screen, `pamtester gdm-face`, extension activation, or keyring test has been performed; no universal webcam compatibility is claimed (target hardware is the Dynabook Portégé X40-J IR camera `04f2:b6f0` with Gaze liveness). Fedora `authselect select gaze`, Debian/Ubuntu `pam-auth-update --package`, and openSUSE `pam-config --add --gaze` are operator-run steps. See [docs/GDM_INTEGRATION.md](docs/GDM_INTEGRATION.md) for the 12-check disposable-GDM validation protocol.
 
 ## Uninstallation
 

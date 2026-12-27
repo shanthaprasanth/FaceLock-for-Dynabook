@@ -10,11 +10,13 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Optional
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_DIR / "facelock"))
@@ -617,6 +619,8 @@ def make_gdm_extension(root: Path, shell_versions=None, uuid="gaze@gundulabs.com
         "name": "Gaze Face Authentication",
         "version": version,
         "shell-version": shell_versions if shell_versions is not None else ["45", "46", "47", "48", "49", "50", "51"],
+        "session-modes": ["user", "unlock-dialog", "gdm"],
+        "settings-schema": "org.gnome.shell.extensions.gaze",
     }
     (ext_dir / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
     (ext_dir / "extension.js").write_text("// mock\n", encoding="utf-8")
@@ -626,7 +630,11 @@ def make_gdm_extension(root: Path, shell_versions=None, uuid="gaze@gundulabs.com
 def make_mock_tool(bindir: Path, name: str, script_body: str) -> Path:
     bindir.mkdir(parents=True, exist_ok=True)
     tool = bindir / name
-    tool.write_text("#!/usr/bin/env bash\n" + script_body + "\n", encoding="utf-8")
+    log_line = (
+        'if [[ -n "${FACELOCK_MOCK_LOG:-}" ]]; then '
+        f'printf "%s %s\\n" "{name}" "$*" >>"$FACELOCK_MOCK_LOG"; fi\n'
+    )
+    tool.write_text("#!/usr/bin/env bash\n" + log_line + script_body + "\n", encoding="utf-8")
     tool.chmod(0o755)
     return tool
 
@@ -645,6 +653,8 @@ class TestGdmArchitecture(unittest.TestCase):
         with_authselect: bool = False,
         authselect_output: str = "gaze\nwith-silent-lastlog",
         with_pam_auth_update: bool = False,
+        with_pam_config: bool = False,
+        gdm_disable_user_extensions: Optional[str] = None,
     ) -> dict[str, str]:
         tmp = Path(td)
         env = make_mock_root(tmp, os_id=os_id, os_like=os_like, dm="gdm")
@@ -689,6 +699,19 @@ class TestGdmArchitecture(unittest.TestCase):
             (root / "usr/share/pam-configs").mkdir(parents=True, exist_ok=True)
             (root / "usr/share/pam-configs/gaze").write_text("Name: Gaze\n", encoding="utf-8")
 
+        if with_pam_config:
+            make_mock_tool(bindir, "pam-config", "exit 0")
+            def_file = root / "usr/lib/pam-config.d/gaze.conf"
+            def_file.parent.mkdir(parents=True, exist_ok=True)
+            def_file.write_text("[pam_gaze.so]\nAuth: auth\tsufficient\tpam_gaze.so\nAuth-Priority: 800\n", encoding="utf-8")
+
+        if gdm_disable_user_extensions is not None:
+            dis_mock = make_mock_tool(bindir, "gdm-disable-check", f"echo {gdm_disable_user_extensions}")
+            env["FACELOCK_MOCK_GDM_DISABLE_EXTENSIONS"] = str(dis_mock)
+
+        hook_log = tmp / "hook_log.txt"
+        hook_log.write_text("", encoding="utf-8")
+        env["FACELOCK_MOCK_LOG"] = str(hook_log)
         env["PATH"] = str(bindir) + ":" + env.get("PATH", "")
         return env
 
@@ -696,21 +719,39 @@ class TestGdmArchitecture(unittest.TestCase):
         sys.path.insert(0, str(PROJECT_DIR / "integrations/gdm"))
         import gdm_pam  # noqa: E402
 
-        for family, expected_stack in [
-            ("arch", "system-local-login"),
-            ("fedora", "password-auth"),
-            ("debian", "@include common-account"),
-        ]:
+        expected_auth_chain = [
+            "auth        required     pam_env.so",
+            "auth        requisite    pam_faillock.so preauth",
+            "auth        [success=1 default=ignore] pam_gaze.so",
+            "auth        requisite    pam_deny.so",
+            "auth        required     pam_faillock.so authsucc",
+            "auth        required     pam_permit.so",
+        ]
+        family_stacks = {
+            "arch": ["account     include      system-auth", "session     include      system-local-login"],
+            "fedora": ["auth        include      postlogin", "account     include      system-auth", "session     include      system-auth"],
+            "debian": ["account     include      common-account", "session     include      common-session"],
+            "suse": ["auth        include      postlogin-auth", "account     substack     common-account", "session     substack     common-session"],
+        }
+        for family, expected_stacks in family_stacks.items():
             with self.subTest(family=family):
                 content = gdm_pam.generate_gdm_face_pam(family)
-                self.assertIn("pam_gaze.so", content)
-                self.assertIn(expected_stack, content)
+                lines = [l.strip() for l in content.splitlines() if l.strip() and not l.strip().startswith("#")]
+                self.assertEqual(lines[:6], [l.strip() for l in expected_auth_chain])
+                for expected in expected_stacks:
+                    self.assertIn(expected, lines)
+                self.assertIn("password    required     pam_deny.so", lines)
+                self.assertIn("-auth       optional     pam_gnome_keyring.so use_authtok", lines)
+                self.assertIn("-auth       optional     pam_oo7.so", lines)
+                self.assertIn("-session    optional     pam_gnome_keyring.so auto_start", lines)
+                self.assertIn("-session    optional     pam_oo7.so auto_start", lines)
                 self.assertNotIn("pam_gaze_grosshack.so", content)
                 val = gdm_pam.validate_gdm_face_content(content)
                 self.assertTrue(val["valid"], val["issues"])
+                self.assertTrue(val["auth_chain_safe"])
 
         with self.assertRaises(ValueError):
-            gdm_pam.generate_gdm_face_pam("suse")
+            gdm_pam.generate_gdm_face_pam("unknown")
 
     def test_gdm_face_rejects_deprecated_grosshack(self):
         sys.path.insert(0, str(PROJECT_DIR / "integrations/gdm"))
@@ -778,9 +819,20 @@ class TestGdmArchitecture(unittest.TestCase):
             gdm_face = root / "etc/pam.d/gdm-face"
             pkg_content = (
                 "#%PAM-1.0\n"
-                "auth       sufficient   pam_gaze.so\n"
-                "account    include      system-local-login\n"
-                "session    include      system-local-login\n"
+                "auth        required                                     pam_env.so\n"
+                "auth        requisite                                    pam_faillock.so preauth\n"
+                "auth        [success=1 default=ignore]                   pam_gaze.so\n"
+                "auth        requisite                                    pam_deny.so\n"
+                "auth        required                                     pam_faillock.so authsucc\n"
+                "auth        required                                     pam_permit.so\n"
+                "-auth       optional                                     pam_gnome_keyring.so use_authtok\n"
+                "-auth       optional                                     pam_oo7.so\n"
+                "account     required                                     pam_nologin.so\n"
+                "account     include                                      system-auth\n"
+                "password    required                                     pam_deny.so\n"
+                "session     include                                      system-local-login\n"
+                "-session    optional                                     pam_gnome_keyring.so auto_start\n"
+                "-session    optional                                     pam_oo7.so auto_start\n"
             )
             gdm_face.write_text(pkg_content, encoding="utf-8")
             env["FACELOCK_MOCK_PACMAN_OWNER"] = f"{gdm_face} is owned by gaze-gnome-extension 0.7.0-1"
@@ -793,6 +845,18 @@ class TestGdmArchitecture(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(gdm_face.read_text(encoding="utf-8"), pkg_content)
+
+            # An unsafe package-owned file must be preserved but NOT accepted.
+            unsafe = "#%PAM-1.0\nauth sufficient pam_gaze.so\naccount include system-auth\nsession include system-local-login\n"
+            gdm_face.write_text(unsafe, encoding="utf-8")
+            res2 = subprocess.run(
+                [str(PROJECT_DIR / "integrations/gdm/adapter.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertEqual(gdm_face.read_text(encoding="utf-8"), unsafe)
 
     def test_gdm_fedora_authselect_handler(self):
         with tempfile.TemporaryDirectory() as td:
@@ -808,7 +872,11 @@ class TestGdmArchitecture(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn("password-auth", (root / "etc/pam.d/gdm-face").read_text(encoding="utf-8"))
+            fedora_face = (root / "etc/pam.d/gdm-face").read_text(encoding="utf-8")
+            self.assertIn("account     include      system-auth", fedora_face)
+            self.assertIn("session     include      postlogin", fedora_face)
+            self.assertIn("auth        include      postlogin", fedora_face)
+            self.assertIn("password    required     pam_deny.so", fedora_face)
             self.assertEqual(gdm_pw.read_text(encoding="utf-8"), pw_orig)
 
     def test_gdm_debian_ubuntu_pam_auth_update_handler(self):
@@ -826,12 +894,15 @@ class TestGdmArchitecture(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertIn("@include common-account", (root / "etc/pam.d/gdm-face").read_text(encoding="utf-8"))
+                deb_face = (root / "etc/pam.d/gdm-face").read_text(encoding="utf-8")
+                self.assertIn("account     include      common-account", deb_face)
+                self.assertIn("session     include      common-session", deb_face)
+                self.assertIn("password    required     pam_deny.so", deb_face)
                 self.assertEqual(gdm_pw.read_text(encoding="utf-8"), pw_orig)
 
     def test_gdm_unsupported_distro_and_gaze_version(self):
         with tempfile.TemporaryDirectory() as td:
-            env = self._gdm_env(td, os_id="opensuse-tumbleweed", os_like="opensuse suse")
+            env = self._gdm_env(td, os_id="nixos", os_like="")
             res = subprocess.run(
                 [str(PROJECT_DIR / "integrations/gdm/adapter.sh")],
                 env=env,
@@ -912,21 +983,24 @@ class TestGdmArchitecture(unittest.TestCase):
         import gdm_pam  # noqa: E402
 
         content = gdm_pam.generate_gdm_face_pam("fedora")
+        idx = lambda needle: content.index(needle)
+        self.assertLess(idx("pam_faillock.so preauth"), idx("pam_gaze.so"))
+        self.assertLess(idx("pam_gaze.so"), idx("pam_deny.so"))
+        self.assertLess(idx("pam_deny.so"), idx("pam_faillock.so authsucc"))
+        self.assertLess(idx("pam_faillock.so authsucc"), idx("auth        required     pam_permit.so"))
+        self.assertNotIn("auth       optional     pam_permit.so", content)
         self.assertNotIn("auth       substack     password-auth", content)
-        self.assertLess(content.index("pam_gaze.so"), content.index("pam_permit.so"))
-        self.assertIn("account    include      password-auth", content)
-        self.assertIn("session    include      password-auth", content)
+        self.assertIn("account     include      system-auth", content)
+        self.assertIn("session     include      system-auth", content)
 
     def test_gdm_grosshack_comment_allowed_active_rejected(self):
         sys.path.insert(0, str(PROJECT_DIR / "integrations/gdm"))
         import gdm_pam  # noqa: E402
 
-        with_comment = (
-            "#%PAM-1.0\n"
-            "# Replaced pam_gaze_grosshack.so with pam_gaze.so\n"
-            "auth       [success=done default=ignore] pam_gaze.so\n"
-            "account    include      system-local-login\n"
-            "session    include      system-local-login\n"
+        safe = gdm_pam.generate_gdm_face_pam("arch")
+        with_comment = safe.replace(
+            gdm_pam.BEGIN_MARKER,
+            gdm_pam.BEGIN_MARKER + "\n# Replaced pam_gaze_grosshack.so with pam_gaze.so",
         )
         val = gdm_pam.validate_gdm_face_content(with_comment)
         self.assertTrue(val["valid"], val["issues"])
@@ -1001,6 +1075,486 @@ class TestGdmArchitecture(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertTrue(gdm_face.is_symlink())
             self.assertTrue(decoy.exists())
+
+
+class TestGdmHardening(unittest.TestCase):
+    """Regression tests for GDM PAM fail-closed behavior, extension status,
+    atomicity, distro safety, and interrupted/uninstall lifecycle.
+    """
+
+    def _env(self, td: str, **kwargs):
+        return TestGdmArchitecture()._gdm_env(td, **kwargs)
+
+    def test_gdm_face_rejects_auth_bypass_patterns(self):
+        sys.path.insert(0, str(PROJECT_DIR / "integrations/gdm"))
+        import gdm_pam  # noqa: E402
+
+        safe = gdm_pam.generate_gdm_face_pam("arch")
+        unsafe_cases = {
+            "original_bypass_success_done_plus_optional_permit": safe.replace(
+                "[success=1 default=ignore] pam_gaze.so", "[success=done default=ignore] pam_gaze.so"
+            ).replace(
+                "auth        requisite    pam_deny.so", "auth        optional     pam_permit.so\nauth        requisite    pam_deny.so"
+            ),
+            "optional_permit_after_gaze": safe.replace(
+                "auth        requisite    pam_deny.so", "auth        optional     pam_permit.so\nauth        requisite    pam_deny.so"
+            ),
+            "success_sufficient_gaze": safe.replace(
+                "auth        [success=1 default=ignore] pam_gaze.so", "auth        sufficient   pam_gaze.so"
+            ),
+            "simultaneous_option": safe.replace(
+                "pam_gaze.so", "pam_gaze.so simultaneous"
+            ),
+            "missing_faillock_preauth": safe.replace(
+                "auth        requisite    pam_faillock.so preauth\n", ""
+            ),
+            "missing_faillock_authsucc": safe.replace(
+                "auth        required     pam_faillock.so authsucc\n", ""
+            ),
+            "authfail_counts_rejected_faces": safe.replace(
+                "auth        requisite    pam_deny.so",
+                "auth        [default=bad success=ok user_unknown=ignore] pam_faillock.so authfail\n"
+                "auth        requisite    pam_deny.so",
+            ),
+            "missing_pam_deny": safe.replace("auth        requisite    pam_deny.so\n", ""),
+            "password_not_denied": safe.replace(
+                "password    required     pam_deny.so", "password    include      system-local-login"
+            ),
+            "missing_session_stack": safe.replace(
+                "session     include      system-local-login\n", ""
+            ),
+            "account_fail_open": safe.replace(
+                "account     required     pam_nologin.so", "account     sufficient   pam_permit.so"
+            ),
+            "grosshack_active": safe.replace("pam_gaze.so", "pam_gaze_grosshack.so"),
+        }
+        auth_chain_cases = {
+            "original_bypass_success_done_plus_optional_permit",
+            "optional_permit_after_gaze",
+            "success_sufficient_gaze",
+            "simultaneous_option",
+            "missing_faillock_preauth",
+            "missing_faillock_authsucc",
+            "authfail_counts_rejected_faces",
+            "missing_pam_deny",
+            "grosshack_active",
+        }
+        for name, content in unsafe_cases.items():
+            with self.subTest(case=name):
+                res = gdm_pam.validate_gdm_face_content(content)
+                self.assertFalse(res["valid"], f"{name} was accepted")
+                if name in auth_chain_cases:
+                    self.assertFalse(res["auth_chain_safe"], f"{name} auth chain marked safe")
+
+    def test_gdm_face_accepts_upstream_packaged_stacks(self):
+        sys.path.insert(0, str(PROJECT_DIR / "integrations/gdm"))
+        import gdm_pam  # noqa: E402
+
+        upstream_common = (
+            "auth        required                                     pam_env.so\n"
+            "# Face-only, so the lockout gate has to sit in front of Gaze.\n"
+            "auth        requisite                                    pam_faillock.so preauth\n"
+            "auth        [success=1 default=ignore]                   pam_gaze.so\n"
+            "auth        requisite                                    pam_deny.so\n"
+            "auth        required                                     pam_faillock.so authsucc\n"
+            "auth        required                                     pam_permit.so\n"
+            "-auth       optional                                     pam_gnome_keyring.so use_authtok\n"
+            "-auth       optional                                     pam_oo7.so\n"
+        )
+        stacks = {
+            "fedora": upstream_common + "auth        include                                      postlogin\n"
+            "account     required                                     pam_nologin.so\n"
+            "account     include                                      system-auth\n"
+            "password    required                                     pam_deny.so\n"
+            "session     required                                     pam_loginuid.so\n"
+            "session     include                                      system-auth\n"
+            "session     include                                      postlogin\n"
+            "-session    optional                                     pam_gnome_keyring.so auto_start\n"
+            "-session    optional                                     pam_oo7.so auto_start\n",
+            "arch": upstream_common +
+            "account     required                                     pam_nologin.so\n"
+            "account     include                                      system-auth\n"
+            "password    required                                     pam_deny.so\n"
+            "session     include                                      system-local-login\n"
+            "-session    optional                                     pam_gnome_keyring.so auto_start\n"
+            "-session    optional                                     pam_oo7.so auto_start\n",
+            "debian": upstream_common +
+            "account     required                                     pam_nologin.so\n"
+            "account     include                                      common-account\n"
+            "password    required                                     pam_deny.so\n"
+            "session     required                                     pam_loginuid.so\n"
+            "session     include                                      common-session\n"
+            "-session    optional                                     pam_gnome_keyring.so auto_start\n"
+            "-session    optional                                     pam_oo7.so auto_start\n",
+            "suse": upstream_common + "auth        include                                      postlogin-auth\n"
+            "account     required                                     pam_nologin.so\n"
+            "account     substack                                     common-account\n"
+            "account     include                                      postlogin-account\n"
+            "password    required                                     pam_deny.so\n"
+            "session     required                                     pam_loginuid.so\n"
+            "session     optional                                     pam_keyinit.so force revoke\n"
+            "session     substack                                     common-session\n"
+            "session     include                                      postlogin-session\n"
+            "-session    optional                                     pam_gnome_keyring.so auto_start\n"
+            "-session    optional                                     pam_oo7.so auto_start\n",
+        }
+        for family, content in stacks.items():
+            with self.subTest(family=family):
+                res = gdm_pam.validate_gdm_face_content(content)
+                self.assertTrue(res["valid"], res["issues"])
+                self.assertFalse(res["managed_by_facelock"])
+
+    def test_gdm_extension_metadata_authoritative_and_gdm_mode(self):
+        sys.path.insert(0, str(PROJECT_DIR / "integrations/gdm"))
+        import gnome_extension  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td, ext_shell_versions=["45", "46", "47"])
+            root = Path(env["FACELOCK_ROOT"])
+            res = subprocess.run(
+                [str(PROJECT_DIR / "integrations/gdm/gnome_extension.py"), "status"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0)
+            data = json.loads(res.stdout)
+            self.assertTrue(data["shell_compatible"])
+            self.assertTrue(data["gdm_session_mode_declared"])
+            self.assertFalse(data["extension_activation_verified"])
+            self.assertIn("45-51", data["upstream_documented_shell_range"])
+
+            # Shell 52 not declared by installed metadata -> incompatible.
+            env["FACELOCK_MOCK_GNOME_SHELL_VERSION"] = "GNOME Shell 52.0"
+            res2 = subprocess.run(
+                [str(PROJECT_DIR / "integrations/gdm/gnome_extension.py"), "status"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertFalse(json.loads(res2.stdout)["shell_compatible"])
+
+            # Metadata without 'gdm' session mode is rejected.
+            meta_path = root / "usr/share/gnome-shell/extensions/gaze@gundulabs.com/metadata.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["session-modes"] = ["user", "unlock-dialog"]
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+            env["FACELOCK_MOCK_GNOME_SHELL_VERSION"] = "GNOME Shell 47.2"
+            info = gnome_extension.inspect_extension(root)
+            self.assertFalse(info["gdm_session_mode_declared"])
+            self.assertTrue(info["issues"])
+
+    def test_gdm_extension_dconf_not_conflated_with_activation(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td)
+            root = Path(env["FACELOCK_ROOT"])
+            log = Path(env["FACELOCK_MOCK_LOG"])
+
+            res = subprocess.run(
+                [str(PROJECT_DIR / "integrations/gdm/gnome_extension.py"), "enable"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["dconf_action"], "created")
+            self.assertEqual(data["status"], "configured")
+            self.assertFalse(data["extension_activation_verified"])
+            self.assertTrue(data["reboot_or_restart_required"])
+            self.assertIn("does NOT activate", data["note"])
+            self.assertIn("dconf update", log.read_text(encoding="utf-8"))
+
+            # Status must not claim activation just because dconf keyfile exists.
+            status = json.loads(subprocess.check_output(
+                [str(PROJECT_DIR / "integrations/gdm/gnome_extension.py"), "status"],
+                env=env, text=True,
+            ))
+            self.assertTrue(status["dconf_enabled"])
+            self.assertFalse(status["extension_activation_verified"])
+
+            # Upstream's expected pre-reboot failure of gnome-extensions enable is non-fatal.
+            bindir = Path(td) / "another_bindir"
+            missing_mock = make_mock_tool(
+                bindir, "gnome-extensions",
+                "echo 'Extension \"gaze@gundulabs.com\" does not exist' >&2\nexit 1",
+            )
+            env["FACELOCK_MOCK_GNOME_EXTENSIONS"] = str(missing_mock)
+            (root / "etc/dconf/db/gdm.d/99-gaze").unlink()
+            res2 = subprocess.run(
+                [str(PROJECT_DIR / "integrations/gdm/gnome_extension.py"), "enable"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            data2 = json.loads(res2.stdout)
+            self.assertEqual(data2["activation_status"], "pending_shell_restart")
+            self.assertTrue(data2["warnings"])
+
+            # A real hook error must fail closed.
+            err_mock = make_mock_tool(bindir, "gnome-extensions", "echo 'permission denied' >&2\nexit 1")
+            env["FACELOCK_MOCK_GNOME_EXTENSIONS"] = str(err_mock)
+            (root / "etc/dconf/db/gdm.d/99-gaze").unlink()
+            res3 = subprocess.run(
+                [str(PROJECT_DIR / "integrations/gdm/gnome_extension.py"), "enable"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(res3.returncode, 0)
+            self.assertEqual(json.loads(res3.stdout)["status"], "partial")
+
+    def test_gdm_extension_gdm_disable_user_extensions_blocks(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td, gdm_disable_user_extensions="true")
+            root = Path(env["FACELOCK_ROOT"])
+            res = subprocess.run(
+                [str(PROJECT_DIR / "install.sh")],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("gdm_user_extensions_disabled", res.stderr)
+            self.assertFalse((root / "etc/dconf/db/gdm.d/99-gaze").exists())
+            self.assertFalse((root / "etc/pam.d/gdm-face").exists())
+
+    def test_gdm_dry_run_no_files_and_no_hooks(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td)
+            root = Path(env["FACELOCK_ROOT"])
+            log = Path(env["FACELOCK_MOCK_LOG"])
+            res = subprocess.run(
+                [str(PROJECT_DIR / "install.sh"), "--dry-run"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse((root / "etc/pam.d/gdm-face").exists())
+            self.assertFalse((root / "etc/dconf/db/gdm.d/99-gaze").exists())
+            self.assertEqual(log.read_text(encoding="utf-8"), "")
+            self.assertFalse((Path(env["FACELOCK_STATE_DIR"]) / "manifest.json").exists())
+
+    def test_gdm_atomic_write_preserves_metadata_and_records_manifest(self):
+        sys.path.insert(0, str(PROJECT_DIR / "integrations/gdm"))
+        import gdm_pam  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td)
+            root = Path(env["FACELOCK_ROOT"])
+            gdm_face = root / "etc/pam.d/gdm-face"
+            old = gdm_pam.generate_gdm_face_pam("arch")
+            gdm_face.write_text(old, encoding="utf-8")
+            gdm_face.chmod(0o640)
+            manifest = Path(env["FACELOCK_STATE_DIR"]) / "manifest.json"
+            manifest.write_text(json.dumps({
+                "version": 1,
+                "files": [{
+                    "service": "gdm", "action": "created",
+                    "original_path": str(gdm_face), "backup_path": "",
+                    "original_sha256": "", "managed_sha256": gdm_pam._sha256(old),
+                    "timestamp": "20260101T000000",
+                }],
+            }), encoding="utf-8")
+
+            res = subprocess.run(
+                [str(PROJECT_DIR / "integrations/gdm/gdm_pam.py"), "install",
+                 "--distro-family", "arch", "--no-keyring", "--pam-dir", str(root / "etc/pam.d")],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(json.loads(res.stdout)["status"], "updated")
+            self.assertEqual(stat.S_IMODE(gdm_face.stat().st_mode), 0o640)
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            entry = data["files"][0]
+            self.assertTrue(Path(entry["backup_path"]).is_file())
+            self.assertEqual(Path(entry["backup_path"]).read_text(encoding="utf-8"), old)
+            self.assertEqual(list(gdm_face.parent.glob(".*facelock*")), [])
+
+    def test_gdm_opensuse_pam_config_fail_closed_and_safe_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td, os_id="opensuse-tumbleweed", os_like="opensuse suse")
+            root = Path(env["FACELOCK_ROOT"])
+            res = subprocess.run(
+                [str(PROJECT_DIR / "integrations/gdm/adapter.sh")],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("failing closed", res.stderr)
+            self.assertFalse((root / "etc/pam.d/gdm-face").exists())
+
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td, os_id="opensuse-tumbleweed", os_like="opensuse suse", with_pam_config=True)
+            root = Path(env["FACELOCK_ROOT"])
+            common_auth = root / "etc/pam.d/common-auth"
+            common_auth.write_text("# pam-config managed\nauth sufficient pam_unix.so\n", encoding="utf-8")
+            common_auth_orig = common_auth.read_text(encoding="utf-8")
+            res = subprocess.run(
+                [str(PROJECT_DIR / "integrations/gdm/adapter.sh")],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            face = (root / "etc/pam.d/gdm-face").read_text(encoding="utf-8")
+            self.assertIn("auth        include      postlogin-auth", face)
+            self.assertIn("account     substack     common-account", face)
+            self.assertEqual(common_auth.read_text(encoding="utf-8"), common_auth_orig)
+            self.assertNotIn("pam-config update", Path(env["FACELOCK_MOCK_LOG"]).read_text(encoding="utf-8"))
+            val = json.loads(subprocess.check_output(
+                [str(PROJECT_DIR / "integrations/gdm/gdm_pam.py"), "validate", str(root / "etc/pam.d/gdm-face")],
+                env=env, text=True,
+            ))
+            self.assertTrue(val["valid"], val["issues"])
+
+    def test_gdm_shared_stacks_untouched_all_distros(self):
+        cases = [
+            ("cachyos", "arch", {}),
+            ("fedora", "", {"with_authselect": True}),
+            ("debian", "", {"with_pam_auth_update": True}),
+            ("opensuse-tumbleweed", "opensuse suse", {"with_pam_config": True}),
+        ]
+        for os_id, os_like, extra in cases:
+            with self.subTest(os_id=os_id), tempfile.TemporaryDirectory() as td:
+                env = self._env(td, os_id=os_id, os_like=os_like, **extra)
+                root = Path(env["FACELOCK_ROOT"])
+                shared = {}
+                for name, content in [
+                    ("common-auth", "# common-auth managed\nauth sufficient pam_unix.so\n"),
+                    ("system-auth", "# pambase managed\nauth required pam_unix.so\n"),
+                    ("password-auth", "# authselect managed\nauth required pam_unix.so\n"),
+                ]:
+                    path = root / "etc/pam.d" / name
+                    path.write_text(content, encoding="utf-8")
+                    shared[name] = content
+                protected = ["gdm-password", "gdm-fingerprint"]
+                before = {n: (root / "etc/pam.d" / n).read_bytes() for n in protected}
+
+                res = subprocess.run(
+                    [str(PROJECT_DIR / "integrations/gdm/adapter.sh")],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                for name, content in shared.items():
+                    self.assertEqual((root / "etc/pam.d" / name).read_text(encoding="utf-8"), content)
+                for name, data in before.items():
+                    self.assertEqual((root / "etc/pam.d" / name).read_bytes(), data)
+
+    def test_gdm_repeated_install_uninstall_cycles(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td)
+            root = Path(env["FACELOCK_ROOT"])
+            gdm_face = root / "etc/pam.d/gdm-face"
+            dconf_file = root / "etc/dconf/db/gdm.d/99-gaze"
+            pw = (root / "etc/pam.d/gdm-password").read_bytes()
+            fp = (root / "etc/pam.d/gdm-fingerprint").read_bytes()
+            manifest = Path(env["FACELOCK_STATE_DIR"]) / "manifest.json"
+
+            for cycle in range(3):
+                with self.subTest(cycle=cycle):
+                    res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertTrue(gdm_face.is_file())
+                    self.assertTrue(dconf_file.is_file())
+                    res = subprocess.run([str(PROJECT_DIR / "uninstall.sh")], env=env, capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertFalse(gdm_face.exists())
+                    self.assertFalse(dconf_file.exists())
+                    self.assertEqual((root / "etc/pam.d/gdm-password").read_bytes(), pw)
+                    self.assertEqual((root / "etc/pam.d/gdm-fingerprint").read_bytes(), fp)
+                    self.assertFalse(manifest.exists())
+
+    def test_gdm_uninstall_strips_unsafe_external_edits(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td)
+            root = Path(env["FACELOCK_ROOT"])
+            gdm_face = root / "etc/pam.d/gdm-face"
+            manifest = Path(env["FACELOCK_STATE_DIR"]) / "manifest.json"
+            subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, check=True, capture_output=True)
+            original = gdm_face.read_text(encoding="utf-8")
+            gdm_face.write_text(original + "# custom edit\n", encoding="utf-8")
+
+            res = subprocess.run([str(PROJECT_DIR / "uninstall.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            remaining = gdm_face.read_text(encoding="utf-8")
+            self.assertIn("# custom edit", remaining)
+            self.assertNotIn("pam_gaze.so", remaining)
+            self.assertNotIn("pam_faillock.so", remaining)
+            self.assertTrue(manifest.is_file())
+
+            res2 = subprocess.run([str(PROJECT_DIR / "uninstall.sh"), "--force"], env=env, capture_output=True, text=True)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertFalse(gdm_face.exists())
+            self.assertFalse(manifest.exists())
+
+    def test_gdm_adapter_uninstall_cleans_manifest(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td)
+            root = Path(env["FACELOCK_ROOT"])
+            gdm_face = root / "etc/pam.d/gdm-face"
+            dconf_file = root / "etc/dconf/db/gdm.d/99-gaze"
+            manifest = Path(env["FACELOCK_STATE_DIR"]) / "manifest.json"
+            subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, check=True, capture_output=True)
+            self.assertTrue(manifest.is_file())
+
+            res = subprocess.run(
+                [str(PROJECT_DIR / "integrations/gdm/adapter.sh"), "--uninstall"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(gdm_face.exists())
+            self.assertFalse(dconf_file.exists())
+            self.assertFalse(manifest.exists())
+
+    def test_gdm_install_force_replaces_invalid_file_only_with_backup(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td)
+            root = Path(env["FACELOCK_ROOT"])
+            gdm_face = root / "etc/pam.d/gdm-face"
+            unsafe = "#%PAM-1.0\nauth optional pam_permit.so\naccount include system-auth\nsession include system-local-login\n"
+            gdm_face.write_text(unsafe, encoding="utf-8")
+            manifest = Path(env["FACELOCK_STATE_DIR"]) / "manifest.json"
+
+            res = subprocess.run([str(PROJECT_DIR / "install.sh")], env=env, capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(gdm_face.read_text(encoding="utf-8"), unsafe)
+
+            res2 = subprocess.run(
+                [str(PROJECT_DIR / "install.sh"), "--force"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            sys.path.insert(0, str(PROJECT_DIR / "integrations/gdm"))
+            import gdm_pam  # noqa: E402
+            val = gdm_pam.validate_gdm_face_content(gdm_face.read_text(encoding="utf-8"))
+            self.assertTrue(val["valid"], val["issues"])
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            face_entries = [e for e in data["files"] if e["original_path"] == str(gdm_face)]
+            self.assertEqual(len(face_entries), 1)
+            bak = Path(face_entries[0]["backup_path"])
+            self.assertEqual(bak.read_text(encoding="utf-8"), unsafe)
+
+            # Symlink refusal still applies with --force.
+            gdm_face.unlink()
+            decoy = Path(td) / "decoy"
+            decoy.write_text("untouched\n", encoding="utf-8")
+            gdm_face.symlink_to(decoy)
+            res3 = subprocess.run(
+                [str(PROJECT_DIR / "install.sh"), "--force"],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(res3.returncode, 0)
+            self.assertEqual(decoy.read_text(encoding="utf-8"), "untouched\n")
+            self.assertTrue(gdm_face.is_symlink())
+
+    def test_gdm_interrupted_install_recoverable_by_uninstall(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = self._env(td)
+            root = Path(env["FACELOCK_ROOT"])
+            gdm_face = root / "etc/pam.d/gdm-face"
+            dconf_file = root / "etc/dconf/db/gdm.d/99-gaze"
+            manifest = Path(env["FACELOCK_STATE_DIR"]) / "manifest.json"
+            # Simulate crash right after first atomic write, before GDM dconf step.
+            subprocess.run(
+                [str(PROJECT_DIR / "integrations/gdm/gdm_pam.py"), "install",
+                 "--distro-family", "arch", "--pam-dir", str(root / "etc/pam.d")],
+                env=env, check=True, capture_output=True,
+            )
+            self.assertTrue(manifest.is_file())
+            self.assertEqual(len(json.loads(manifest.read_text())["files"]), 1)
+            self.assertFalse(dconf_file.exists())
+
+            res = subprocess.run([str(PROJECT_DIR / "uninstall.sh")], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(gdm_face.exists())
+            self.assertFalse(manifest.exists())
 
 
 if __name__ == "__main__":

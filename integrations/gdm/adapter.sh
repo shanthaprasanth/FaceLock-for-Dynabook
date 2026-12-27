@@ -4,7 +4,8 @@
 # IMPORTANT:
 # - Uses the dedicated `/etc/pam.d/gdm-face` PAM service documented by Gaze >= 0.7.0.
 # - Does NOT reuse the generic `gdm-password` PAM insertion adapter.
-# - Preserves `/etc/pam.d/gdm-password` and `/etc/pam.d/gdm-fingerprint` untouched.
+# - Preserves `/etc/pam.d/gdm-password`, `/etc/pam.d/gdm-fingerprint`,
+#   `common-*`, and authselect-managed stacks untouched.
 # - Manages Gaze GNOME extension (`gaze@gundulabs.com`) and GDM dconf keyfile lifecycle.
 
 set -euo pipefail
@@ -16,14 +17,16 @@ source "${PROJECT_DIR}/facelock/common.sh"
 
 ACTION="install"
 DRY_RUN="false"
+FORCE="false"
 
 for arg in "$@"; do
     case "$arg" in
         --dry-run) DRY_RUN="true" ;;
+        --force) FORCE="true" ;;
         --uninstall) ACTION="uninstall" ;;
         --status) ACTION="status" ;;
         -h|--help)
-            echo "Usage: $0 [--dry-run] [--uninstall|--status]"
+            echo "Usage: $0 [--dry-run] [--force] [--uninstall|--status]"
             exit 0
             ;;
         *)
@@ -49,20 +52,28 @@ if [[ "$ACTION" == "status" ]]; then
 fi
 
 if [[ "$ACTION" == "uninstall" ]]; then
-    rm_args=(remove --pam-dir "$pam_dir")
+    restore_args=()
+    [[ "$DRY_RUN" == "true" ]] && restore_args+=(--dry-run)
+    [[ "$FORCE" == "true" ]] && restore_args+=(--force)
+    "${PROJECT_DIR}/scripts/restore.sh" "${restore_args[@]}"
     ext_args=(disable)
-    if [[ "$DRY_RUN" == "true" ]]; then
-        rm_args+=(--dry-run)
-        ext_args+=(--dry-run)
-    fi
-    python3 "${ADAPTER_DIR}/gdm_pam.py" "${rm_args[@]}"
+    [[ "$DRY_RUN" == "true" ]] && ext_args+=(--dry-run)
     python3 "${ADAPTER_DIR}/gnome_extension.py" "${ext_args[@]}"
     exit 0
 fi
 
 # 1. Detect distribution and ensure a documented GDM integration path exists.
-OS_ENV="$("${PROJECT_DIR}/scripts/detect-os.sh" --env)"
+os_rc=0
+OS_ENV="$("${PROJECT_DIR}/scripts/detect-os.sh" --env)" || os_rc=$?
+if [[ -z "$OS_ENV" || "$os_rc" -gt 1 ]]; then
+    log_err "[gdm] OS detection failed (exit ${os_rc})."
+    exit 1
+fi
 eval "$OS_ENV"
+if [[ "$OS_SUPPORTED" != "true" ]]; then
+    log_err "[gdm] GDM gdm-face integration is UNSUPPORTED on OS '${OS_ID}' (unsupported distribution)."
+    exit 1
+fi
 
 case "$OS_FAMILY" in
     arch)
@@ -73,6 +84,9 @@ case "$OS_FAMILY" in
         ;;
     debian)
         DISTRO_HANDLER="${ADAPTER_DIR}/distros/debian.sh"
+        ;;
+    suse)
+        DISTRO_HANDLER="${ADAPTER_DIR}/distros/opensuse.sh"
         ;;
     *)
         log_err "[gdm] GDM gdm-face integration is UNSUPPORTED on OS '${OS_ID}' (family=${OS_FAMILY}): no documented Gaze 0.7.0 GDM integration path verified."
@@ -119,9 +133,7 @@ handler_args=()
 bash "$DISTRO_HANDLER" "${handler_args[@]}"
 
 # 5. Manage Gaze GNOME extension & GDM dconf configuration.
-dconf_existed_before="false"
-[[ -f "$dconf_file" ]] && dconf_existed_before="true"
-
+# Manifest recording happens inside gnome_extension.py BEFORE the atomic write.
 ext_args=(enable)
 [[ "$DRY_RUN" == "true" ]] && ext_args+=(--dry-run)
 ext_rc=0
@@ -132,14 +144,12 @@ try:
 except Exception:
     print("")
 ' "$ext_out")"
-if [[ "$DRY_RUN" == "false" && "$dconf_existed_before" == "false" && "$dconf_action" == "created" && -f "$dconf_file" ]]; then
-    "${PROJECT_DIR}/scripts/backup.sh" --record-created --service gdm "$dconf_file"
-fi
 if [[ "$ext_rc" -ne 0 ]]; then
     log_err "[gdm] GNOME extension lifecycle check failed: $ext_out"
     exit 1
 fi
-log_ok "[gdm] GNOME extension & dconf status: ${dconf_action}"
+log_ok "[gdm] GNOME extension / dconf status: ${dconf_action}"
+log_warn "[gdm] dconf update does not activate the extension. Reboot (or restart GDM) and verify with 'gnome-extensions info gaze@gundulabs.com'."
 
 # 6. Post-flight verification: gdm-password & gdm-fingerprint must be byte-for-byte unchanged.
 pw_after_sha="$(sha256sum "${pam_dir}/gdm-password" | awk '{print $1}')"
@@ -155,5 +165,5 @@ if [[ -n "$fp_before_sha" ]]; then
     fi
 fi
 
-log_ok "[gdm] Dedicated GDM gdm-face integration ready (gdm-password and gdm-fingerprint preserved)."
+log_ok "[gdm] Dedicated GDM gdm-face integration configured (gdm-password and gdm-fingerprint preserved)."
 log_info "[gdm] For automatic GNOME Keyring unlock on face login, enroll TPM keyring via: sudo gaze keyring"
