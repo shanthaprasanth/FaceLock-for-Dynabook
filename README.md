@@ -1,156 +1,144 @@
 # FaceLock-for-Dynabook
 
-Windows Hello-style IR face authentication integration for the **Dynabook Portégé X40-J** on Linux, powered by [Gaze](https://gaze.gundulabs.com) (`>= 0.7.0`).
+Linux face-authentication integration for the **Dynabook Portégé X40-J**, built around [Gaze](https://gaze.gundulabs.com) (`>= 0.7.0`).
 
-> **Hardware Scope:** This project is built and validated specifically for the **Dynabook Portégé X40-J** (`PPH13G-07000LE1`) with its integrated **Chicony USB `04f2:b6f0`** IR camera. It does not claim compatibility with arbitrary laptops or webcams.
+FaceLock configures supported PAM/display-manager integration points so Gaze can be used for face authentication while preserving normal password and (where already configured) fingerprint fallback. It is intentionally scoped to the target Dynabook hardware and does **not** claim universal webcam or laptop compatibility.
 
----
+## Key features
 
-## Supported Hardware
+- **Gaze-based integration** — uses `pam_gaze.so` / Gaze tooling; FaceLock does not ship its own face-recognition engine or face database.
+- **Target-hardware focus** — developed and validated on the Dynabook Portégé X40-J with its integrated Chicony IR camera (`04f2:b6f0`).
+- **Fallback-preserving** — keeps password fallback intact and does not remove existing fingerprint authentication.
+- **Safety checks** — verifies supported OS/hardware, Gaze version, PAM module presence, and Gaze liveness configuration before making changes.
+- **Backup and rollback** — backs up managed PAM files and rolls back FaceLock changes if installation fails.
+- **Dry-run mode** — previews detection and planned changes without modifying system files.
 
-| Component | Expected Value |
-| :--- | :--- |
-| **Laptop** | Dynabook Portégé X40-J (`PPH13G`) |
-| **Camera USB ID** | `04f2:b6f0` (Chicony Electronics Co., Ltd Web Camera - HD) |
-| **IR Sensor** | Dynamic V4L2 greyscale (`GREY`) capture node (typically `/dev/video2`) |
-| **Backend** | Gaze `>= 0.7.0` (`pam_gaze.so`, IR authentication + liveness enabled) |
+## Hardware compatibility
 
----
+| Component | Expected value |
+|---|---|
+| Laptop | Dynabook Portégé X40-J (`PPH13G` / `PORTEGE X40-J`) |
+| IR camera | Chicony USB `04f2:b6f0` (Web Camera - HD) |
+| IR capture | V4L2 greyscale (`GREY`) node detected by `scripts/detect-hardware.sh` |
+| Authentication backend | Gaze `>= 0.7.0` with `pam_gaze.so` and liveness enabled |
 
-## Supported Linux Distributions
+FaceLock checks for this target hardware and the expected camera. It is not a generic "any laptop webcam" solution.
 
-| Distribution | Package Manager | PAM Directory | Status |
-| :--- | :--- | :--- | :--- |
-| **CachyOS** | `pacman` | `/etc/pam.d` | **Tested** (with `greetd` + Noctalia Greeter) |
-| **Arch Linux** | `pacman` | `/etc/pam.d` | Supported (mock-tested; shares CachyOS PAM layout) |
-| **Fedora** | `dnf` | `/etc/pam.d` | Supported (mock-tested; live test pending) |
-| **openSUSE** (Tumbleweed / Leap) | `zypper` | `/etc/pam.d` | Supported (mock-tested; live test pending) |
-| **Debian** | `apt` | `/etc/pam.d` | Supported (mock-tested; live test pending) |
-| **Ubuntu** | `apt` | `/etc/pam.d` | Supported (mock-tested; live test pending) |
+## Supported distributions and display managers
 
----
+| Integration | Current status |
+|---|---|
+| CachyOS + greetd/Noctalia | Working reference configuration; tested on the target machine |
+| Arch Linux + greetd | Implemented; automated tests, real-machine validation pending |
+| GDM | Dedicated `gdm-face` architecture; mock-tested, real GDM validation pending |
+| Fedora GDM | Authselect-aware implementation; live validation pending |
+| Debian/Ubuntu GDM | PAM-aware implementation; live validation pending |
+| SDDM | Experimental and unverified |
+| openSUSE GDM | Unsupported / not implemented |
 
-## Supported Display Managers
+Notes:
 
-| Display Manager | PAM Service File | Status & Notes |
-| :--- | :--- | :--- |
-| **greetd** (incl. Noctalia Greeter) | `/etc/pam.d/greetd` | **Tested on CachyOS**. Preserves `pam_securetty.so`, `pam_nologin.so`, `pam_fprintd.so`, and `system-local-login`. |
-| **GDM** | `/etc/pam.d/gdm-face` | **Dedicated architecture** (mock-tested; live GDM test pending). Uses `integrations/gdm/`, requires `gaze-gnome-extension` (`gaze@gundulabs.com`, GNOME Shell 45–51) and Gaze `>= 0.7.0`. Never modifies `gdm-password` or `gdm-fingerprint`. See [docs/GDM_INTEGRATION.md](docs/GDM_INTEGRATION.md). |
-| **SDDM** | `/etc/pam.d/sddm` | **Experimental/unverified**. No service-specific Gaze PAM configuration is documented by Gaze 0.7.0; do not treat as supported until independently verified. |
----
+- A passing mocked test does **not** mean a distribution or display manager is fully supported on real hardware.
+- The installer currently detects supported OS families (`arch`/CachyOS, Fedora, openSUSE, Debian, Ubuntu) and display managers (`greetd`, `gdm`, `sddm`), but only the combinations above should be treated as documented/validated as stated.
+- See [docs/GDM_INTEGRATION.md](docs/GDM_INTEGRATION.md) for the dedicated GDM architecture and safety model.
 
-## Dependencies
+## Requirements
 
-- **Gaze `>= 0.7.0`** (`gaze`, `gazed`, `pam_gaze.so`) — must be installed from your distribution's official/trusted package source. `install.sh` will **never** silently download or install Gaze from untrusted sources.
-- `python3` (standard on all supported distributions)
-- `bash` (`>= 4.0`)
-- Optional helper tools (can be installed with `--install-deps`):
-  - `pamtester` (for testing PAM authentication safely)
-  - `v4l-utils` (`v4l2-ctl`, for verifying IR `GREY` capture capabilities)
+- **Gaze `>= 0.7.0`** installed from a trusted source (provides `gaze`, `gazed`, and `pam_gaze.so`).
+- `python3` and `bash`.
+- Root access for installation/uninstallation (system PAM changes).
+- Optional helper tools: `pamtester` and `v4l-utils` (`v4l2-ctl`).
 
----
+FaceLock does **not** install Gaze automatically.
 
-## Installation (Fish Shell)
+## Clone and installation
 
-1. Run the compatibility check and dry-run first:
-```fish
-cd ~/FaceLock-for-Dynabook
+Clone the repository:
+
+```bash
+git clone https://github.com/shanthaprasanth/FaceLock-for-Dynabook.git
+cd FaceLock-for-Dynabook
+```
+
+Review the planned changes first:
+
+```bash
 ./install.sh --dry-run
 ```
 
-2. Run the installer with `sudo`:
-```fish
-cd ~/FaceLock-for-Dynabook
+If the report looks correct, install:
+
+```bash
 sudo ./install.sh
 ```
 
-To also install missing helper packages (`pamtester`, `v4l-utils`):
-```fish
-sudo ./install.sh --install-deps
+Before installing:
+
+- Install and configure a compatible Gaze release (`>= 0.7.0`) yourself.
+- Make sure Gaze liveness is enabled (`[liveness] enabled = true` in `/etc/gaze/config.toml`).
+- Enroll a face with Gaze (for example: `sudo gaze setup` or `gaze add-face`).
+- Review the dry-run output carefully, especially the detected PAM target.
+
+Useful installer options:
+
+```bash
+./install.sh --check            # compatibility report only
+sudo ./install.sh --install-deps # install helper packages (pamtester, v4l-utils)
+sudo ./install.sh --dm greetd    # override detected display manager (greetd|gdm|sddm)
 ```
 
-`install.sh` will:
-- Detect your OS, Dynabook hardware, Chicony IR camera node, Gaze version, liveness setting, and display manager.
-- Back up the target PAM file to `/var/lib/facelock/backups/` with SHA-256 tracking.
-- Idempotently insert `auth [success=done default=ignore] pam_gaze.so` after pre-checks and before fingerprint/password stacks.
-- Roll back automatically if any step fails.
+## How authentication integration works
 
----
+FaceLock applies display-manager-specific integration logic rather than inserting the same PAM line everywhere.
 
-## Face Enrollment (via Gaze)
+- **greetd**: inserts a managed FaceLock/Gaze PAM block into the detected greetd PAM service (for example `/etc/pam.d/greetd`) after pre-checks and before the existing password/fingerprint stack. The Arch/CachyOS adapter validates the Arch-family environment and refuses unsafe modification of package-managed/PAM-marker cases it cannot safely handle.
+- **GDM**: uses a dedicated `gdm-face` service (`/etc/pam.d/gdm-face`) and related GDM/GNOME integration. It does **not** modify `/etc/pam.d/gdm-password` or `/etc/pam.d/gdm-fingerprint`.
+- **Fedora GDM**: uses an authselect-aware handler and does not hand-edit authselect-managed password stacks.
+- **Debian/Ubuntu GDM**: uses a pam-auth-update-aware handler and does not hand-edit `common-*` or `gdm-password`.
+- **Arch/CachyOS GDM**: uses a package-aware handler (including `pacman -Qo` / `pambase` safety checks) before managing `gdm-face`.
+- **SDDM**: uses the generic PAM integration path but remains **experimental and unverified**.
 
-FaceLock does not maintain its own face database or visual recognition engine. Enroll and manage your IR face profile directly with Gaze:
+FaceLock does not modify `/etc/pam.d/sudo`. Do not add face authentication to `sudo` or other privileged PAM stacks unless you have independently reviewed the security implications.
 
-```fish
-sudo gaze setup
-```
-Or to add/list faces:
-```fish
-gaze add-face
-gaze list-faces
-```
+## Uninstallation
 
----
+Preview what will be restored/removed:
 
-## Testing Face Login
-
-Test the display manager PAM stack without logging out:
-
-```fish
-pamtester greetd "$USER" authenticate
-```
-
-Expected output on face match:
-```text
-Face Verified.
-pamtester: successfully authenticated
-```
-
----
-
-## Uninstallation (Fish Shell)
-
-Preview what will be restored:
-```fish
-cd ~/FaceLock-for-Dynabook
+```bash
 ./uninstall.sh --dry-run
 ```
 
-Uninstall FaceLock-managed PAM changes and restore backups:
-```fish
-cd ~/FaceLock-for-Dynabook
+Uninstall FaceLock-managed changes:
+
+```bash
 sudo ./uninstall.sh
 ```
 
-`uninstall.sh` preserves Gaze, your enrolled face templates, password login, fingerprint login, and any unrelated or newer user PAM edits.
+The uninstaller restores FaceLock-managed PAM backups (or removes only FaceLock-created managed files where appropriate). It preserves Gaze, enrolled face templates, password login, fingerprint login, and unrelated user PAM edits.
 
----
+## Running tests
 
-## Running Automated Tests
+The automated tests use isolated temporary roots (`FACELOCK_ROOT`) and do not touch real system PAM files:
 
-All automated tests use isolated temporary `FACELOCK_ROOT` directories and never touch `/etc/pam.d`:
-
-```fish
-cd ~/FaceLock-for-Dynabook
+```bash
 python3 tests/run_tests.py
 ```
 
----
+## Security and limitations
 
-## Troubleshooting
+- **Liveness is required** — FaceLock refuses installation when Gaze liveness is disabled or cannot be verified.
+- **Fallbacks matter** — password fallback is required; fingerprint fallback is preserved when present. FaceLock is designed to avoid locking you out of password login.
+- **GDM is separate from greetd** — GDM support is implemented as a dedicated `gdm-face` flow and is not yet live-validated on real GDM sessions.
+- **No automatic keyring unlock guarantee** — face login may not unlock GNOME Keyring/KWallet automatically. If you need that behavior, follow Gaze's documented keyring enrollment flow (for example `sudo gaze keyring` / `sudo gaze keyring --kwallet`) and validate it on your system.
+- **No sudo PAM changes** — FaceLock intentionally does not modify `sudo`.
+- **Threat model** — protect the system with full-disk encryption and normal Linux account security. Face authentication is a convenience/login integration, not a substitute for disk encryption or physical security.
 
-- **Daemon not running**: Ensure `gazed` is enabled and active:
-  ```fish
-  sudo systemctl enable --now gazed
-  gaze doctor
-  ```
-- **Wrong `/dev/video*` node**: `scripts/detect-hardware.sh` dynamically finds the V4L2 node supporting `GREY` capture. Verify `/etc/gaze/config.toml` has `ir = "/dev/video2"` (or whichever node `detect-hardware.sh` reports).
-- **Keyring / KWallet stays locked after face login**: Face authentication bypasses typing your password, so PAM keyring modules cannot decrypt your keyring with a password. Use Gaze's TPM-backed keyring enrollment (`sudo gaze keyring` or `sudo gaze keyring --kwallet`).
+## Documentation
 
----
+- [GDM integration guide](docs/GDM_INTEGRATION.md)
+- [Gaze documentation](https://gaze.gundulabs.com)
+- [Changelog](CHANGELOG.md)
 
-## Security Limitations
+## License
 
-- **IR + Liveness Required**: FaceLock requires Gaze `[liveness] enabled = true` and refuses to install if liveness is disabled.
-- **Physical / Root Threat Model**: As noted by `gaze doctor`, TPM-sealed templates and keyring credentials on an unlocked system (or without full-disk encryption) can be accessed by root or offline attacks if the disk is unencrypted. Always use full-disk encryption (LUKS).
-- **No `sudo` PAM Modification**: FaceLock intentionally does **not** modify `/etc/pam.d/sudo` or `system-auth` / `common-auth`.
+See [LICENSE](LICENSE).
